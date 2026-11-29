@@ -31,7 +31,7 @@ sys.path.insert(0, ROOT)
 
 from src.exceptions import SubmissionAborted  # noqa: E402
 from src.interactions.submit import SELECTORS as SUBMIT_SELECTORS  # noqa: E402
-from src.models import SUBMIT_FAILED, SUBMIT_SUCCESS  # noqa: E402
+from src.models import SUBMIT_FAILED, SUBMIT_SUCCESS, SUBMIT_UNKNOWN  # noqa: E402
 from src.pipeline_stages import manual_submit  # noqa: E402
 from src.utils import ManualHoldLock  # noqa: E402
 
@@ -68,6 +68,7 @@ class FakeDriver:
         success: Any = False,
         url_error: BaseException | None = None,
         body_text: str = "",
+        clicked: Any = False,
     ) -> None:
         self._urls = list(urls or ["https://www.wjx.cn/vm/x.aspx#0"])
         self._url_reads = 0
@@ -75,6 +76,8 @@ class FakeDriver:
         self._success_reads = 0
         self._url_error = url_error
         self._body_text = body_text
+        self._clicked = clicked
+        self._clicked_reads = 0
         self.scripts: list[tuple[str, tuple[Any, ...]]] = []
 
     @property
@@ -98,6 +101,12 @@ class FakeDriver:
         if "innerText" in script:
             # 正文基线快照（提交效果判定开始前读一次）
             return self._body_text
+        if "__wjxManualSubmitClicked" in script and "addEventListener" not in script:
+            if isinstance(self._clicked, (list, tuple)):
+                value = self._clicked[min(self._clicked_reads, len(self._clicked) - 1)]
+                self._clicked_reads += 1
+                return value
+            return self._clicked
         return True
 
 
@@ -168,6 +177,17 @@ def test_timeout_is_a_failure_and_says_nothing_was_submitted(
     assert result == SUBMIT_FAILED
     out = capsys.readouterr().out
     assert "没有交出去" in out, "把它说成'没确认'会让人以为平台上多了一条记录"
+
+
+def test_click_without_success_signal_times_out_as_unknown(
+    clock: FakeTime, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """人点过但成功信号没出现：只能判 UNKNOWN，不能谎称“平台没留记录”。"""
+    result = _run(FakeDriver(success=False, clicked=True), timeout=5.0)
+    assert result == SUBMIT_UNKNOWN
+    out = capsys.readouterr().out
+    assert "没有交出去" not in out
+    assert "未知" in out or "未确认" in out
 
 
 def test_timeout_budget_is_consumed_in_slices(clock: FakeTime) -> None:

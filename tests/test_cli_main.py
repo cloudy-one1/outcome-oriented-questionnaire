@@ -134,6 +134,30 @@ def test_resume_explicit_count_equal_to_default_still_counts_as_explicit(
     assert args[1] == 17, "显式 -n 17 应以 17 为准（旧实现会沿用 50）"
 
 
+def test_main_closes_history_on_an_early_validation_exit(monkeypatch, tmp_path) -> None:
+    """DB 打开后发生的参数错误也走同一条收尾，不能把 SQLite 句柄漏给解释器。"""
+    class _TrackingHistory:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def reap_stale_runs(self) -> int:
+            return 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    db = _TrackingHistory()
+    monkeypatch.setattr("src.history.SubmissionHistory", lambda *_a, **_k: db)
+    queue = tmp_path / "empty.txt"
+    queue.write_text("# 没有有效 URL\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--url-file", str(queue), "-H", str(tmp_path / "history.db")])
+
+    assert exc.value.code == 2
+    assert db.closed == 1
+
+
 def test_main_resume_restores_weight_snapshot(db_path: str) -> None:
     """续传要恢复批次权重快照（docs/cli.md「断点续传」承诺的行为）。"""
     snap = {1: {"type": "single", "weights": [0.7, 0.3]}}

@@ -182,11 +182,12 @@ def test_a_failing_reap_never_blocks_the_console() -> None:
 # ---------------------------------------------------------------- main 收尾
 
 class _EntryService:
-    """``main`` 用到的那四个方法的最小替身。"""
+    """``main`` 用到的服务接缝最小替身，并记录收尾顺序。"""
 
     def __init__(self) -> None:
         self.session = object()
         self.closed = 0
+        self.calls: list[str] = []
 
     def auto_load_default_config(self) -> None:
         pass
@@ -194,7 +195,15 @@ class _EntryService:
     def get_db(self):
         return None
 
+    def request_stop(self) -> None:
+        self.calls.append("request_stop")
+
+    def wait_for_run(self, timeout: float | None = None) -> bool:
+        self.calls.append("wait_for_run")
+        return True
+
     def close_db(self) -> None:
+        self.calls.append("close_db")
         self.closed += 1
 
 
@@ -224,6 +233,9 @@ def test_main_closes_the_db_even_when_the_server_raises(
         entry.main([])
 
     assert wired_entry.closed == 1
+    assert wired_entry.calls == ["request_stop", "wait_for_run", "close_db"], (
+        "必须先叫停并等 worker 收尾，再关 DB；否则关闭时 worker 还在写 SQLite"
+    )
 
 
 def test_main_returns_the_server_exit_code(wired_entry, monkeypatch) -> None:

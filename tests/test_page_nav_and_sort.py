@@ -76,19 +76,46 @@ def test_page_counts_parses_the_wrapper_probe() -> None:
     assert page_nav.page_counts(d) == (3, 1)
 
 
-def test_page_counts_degrades_to_single_page_on_garbage() -> None:
-    """探测本身不可信时按"单页"处理：最坏只是不翻页，而不是去点像下一页的键。"""
+def test_page_counts_rejects_untrustworthy_probe_results() -> None:
+    """探测不可信时抛错，绝不能把“读不到分页结构”伪装成单页问卷。"""
     class Garbage:
         def execute_script(self, *_a, **_k):
             return {"pages": 2}          # 不是 JSON 字符串
 
-    assert page_nav.page_counts(Garbage()) == (0, 0)
+    with pytest.raises(page_nav.PageProbeError):
+        page_nav.page_counts(Garbage())
 
     class Boom:
         def execute_script(self, *_a, **_k):
             raise RuntimeError("session gone")
 
-    assert page_nav.page_counts(Boom()) == (0, 0)
+    with pytest.raises(page_nav.PageProbeError):
+        page_nav.page_counts(Boom())
+
+
+@pytest.mark.parametrize("payload", [
+    {"pages": -1, "shown": 0, "lastVisible": False},
+    {"pages": 1, "shown": 2, "lastVisible": False},
+    {"pages": 2, "shown": 1, "lastVisible": "yes"},
+])
+def test_page_probe_rejects_contradictory_shapes(payload) -> None:
+    class BadShape:
+        def execute_script(self, *_a, **_k):
+            return json.dumps(payload)
+
+    with pytest.raises(page_nav.PageProbeError):
+        page_nav.page_counts(BadShape())
+
+
+def test_page_probe_failure_is_failed_not_single_page() -> None:
+    """分页探测不可信时绝不能按单页放行，否则可能提交半份问卷。"""
+    class Boom:
+        def execute_script(self, *_a, **_k):
+            raise RuntimeError("session gone")
+
+    verdict, detail = page_nav.advance_to_next_page(Boom(), {1, 2}, _sleep=_no_sleep)
+    assert verdict == "failed"
+    assert "不提交" in detail
 
 
 # ===========================================================================

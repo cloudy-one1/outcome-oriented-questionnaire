@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import time
 from typing import Any
 
@@ -27,7 +26,10 @@ from ..detection import detect_questions
 from ..exceptions import raise_non_recoverable
 from ..platforms import WJX
 
-logger = logging.getLogger(__name__)
+
+class PageProbeError(RuntimeError):
+    """分页结构探测不可信；调用方必须停止本份提交，不能按单页放行。"""
+
 
 # 刻意**不含** ``#ctlNext`` 与 ``.next``：前者在 SUBMIT_SELECTORS 里是提交键，
 # 后者会命中无数装饰元素。误点提交键等于"只交了第一页"，比翻不了页糟得多。
@@ -65,29 +67,38 @@ return JSON.stringify({{pages: pages, shown: shown, lastVisible: lastVisible}});
 def page_counts(driver: Any) -> tuple[int, int]:
     """``(分页容器数, 其中可见数)``。单页问卷是 ``(0, 0)`` 或 ``(1, 1)``。
 
-    探测本身出问题（脚本被页面改写、会话已失效）时一律按"不是分页问卷"处理 ——
-    这样最坏结果只是"不翻页"，而反过来（猜成多页）会在单页问卷上白点一次下一页键。
+    探测失败会抛 :class:`PageProbeError`。这里不能降级成单页：调用方若据此
+    继续提交，可能把只答了第一页的问卷交出去。
     """
-    pages, _shown, _last = _page_geometry(driver)
-    return pages, _shown
+    pages, shown, _last = _page_geometry(driver)
+    return pages, shown
 
 
 def _page_geometry(driver: Any) -> tuple[int, int, bool]:
-    """``(容器数, 可见数, 最后一个容器是否可见)``；探测失败按单页降级。"""
+    """``(容器数, 可见数, 最后一个容器是否可见)``；探测不可信时抛错。"""
     try:
         raw = driver.execute_script(_DETECT_PAGES_JS)
-    except Exception as _e:  # noqa: BLE001 - 旁路探测，任何失败都只降级为"单页"
-        raise_non_recoverable(_e)
-        logger.debug("分页探测失败，按单页问卷处理: %s", _e)
-        return 0, 0, False
+    except Exception as exc:
+        raise_non_recoverable(exc)
+        raise PageProbeError(f"分页探测脚本执行失败: {type(exc).__name__}: {exc}") from exc
     if not isinstance(raw, str):
-        return 0, 0, False
+        raise PageProbeError(f"分页探测返回了非字符串结果: {type(raw).__name__}")
     try:
         data = json.loads(raw)
-        return (int(data.get("pages", 0)), int(data.get("shown", 0)),
-                bool(data.get("lastVisible", False)))
-    except (ValueError, TypeError, AttributeError):
-        return 0, 0, False
+        pages = int(data.get("pages", 0))
+        shown = int(data.get("shown", 0))
+        last_visible = data.get("lastVisible", False)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise PageProbeError(f"分页探测结果无法解析: {exc}") from exc
+    if pages < 0 or shown < 0 or shown > pages:
+        raise PageProbeError(
+            f"分页探测结果自相矛盾: pages={pages}, shown={shown}"
+        )
+    if not isinstance(last_visible, bool):
+        raise PageProbeError(
+            f"分页探测的 lastVisible 不是布尔值: {last_visible!r}"
+        )
+    return pages, shown, last_visible
 
 _CLICK_NEXT_JS_TEMPLATE = """
 var sels = %s;
@@ -148,7 +159,10 @@ def advance_to_next_page(
     """
     # 先确认"这真是一份分页问卷"：单页问卷没有下一页按钮，但它的提交键可能长得像，
     # 误点就等于只交第一页 —— 所以没有 ≥2 个分页容器时直接判定"没有下一页"。
-    pages, _shown, last_visible = _page_geometry(driver)
+    try:
+        pages, _shown, last_visible = _page_geometry(driver)
+    except PageProbeError as exc:
+        return "failed", f"分页探测失败（{exc}）→ 不提交"
     if pages < 2:
         return "no_more", f"分页容器 {pages} 个，按单页问卷处理"
 
@@ -178,4 +192,4 @@ def advance_to_next_page(
     return "failed", f"点击下一页后 {timeout}s 内可见题号没变化"
 
 
-__all__ = ["NEXT_PAGE_SELECTORS", "advance_to_next_page", "page_counts"]
+__all__ = ["NEXT_PAGE_SELECTORS", "PageProbeError", "advance_to_next_page", "page_counts"]

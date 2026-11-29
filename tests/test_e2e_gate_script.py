@@ -133,13 +133,15 @@ def test_required_file_absent_from_the_report_fails(tmp_path, capsys) -> None:
     assert "contributed no testcases" in capsys.readouterr().out
 
 
-def test_a_partially_skipped_required_file_still_passes(tmp_path) -> None:
-    """只要求"至少一条真跑过"，否则一次正常抖动就会红掉整条 leg。"""
+def test_a_partially_skipped_required_file_fails(tmp_path, capsys) -> None:
+    """点名文件有一条 skip/error 就不算完整验证，不能拿“至少一条跑过”糊弄。"""
     report = _report(tmp_path, [
         ("tests.test_e2e_integration", "test_round_0", "run"),
         ("tests.test_webui_e2e", "test_console_0", "skip"),
         ("tests.test_webui_e2e", "test_console_1", "run")])
-    assert main([report] + REQUIRED) == 0
+    assert main([report] + REQUIRED) == 1
+    out = capsys.readouterr().out
+    assert "tests/test_webui_e2e.py" in out and "skipped=1" in out
 
 
 def test_both_path_shapes_are_accepted(tmp_path) -> None:

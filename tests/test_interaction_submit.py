@@ -333,6 +333,54 @@ class TestNoDoubleClickOnWaitFailure(unittest.TestCase):
             result, SUBMIT_UNKNOWN,
             "补建基线后 URL 未再变化且无成功文案 → 应为 unknown，不能白记一次成功",
         )
+    def test_click_exception_does_not_try_another_selector(self) -> None:
+        """click 调用抛错时效果可能已经发生：只等结果，绝不再点一次。"""
+        from selenium.common.exceptions import WebDriverException
+
+        class _UncertainElement:
+            def __init__(self) -> None:
+                self.clicks = 0
+
+            def click(self) -> None:
+                self.clicks += 1
+                raise WebDriverException("navigation started")
+
+        class _Driver(_FakeDriver):
+            def __init__(self, state: _ScriptResult) -> None:
+                super().__init__(state)
+                self.element = _UncertainElement()
+                self.find_calls = 0
+
+            def find_element(self, by: Any, selector: str) -> _UncertainElement:
+                self.find_calls += 1
+                return self.element
+
+        driver = _Driver(_ScriptResult())
+        result = find_and_click_submit(driver, wait_url_change_timeout=0.4)
+        self.assertEqual(result, SUBMIT_UNKNOWN)
+        self.assertEqual(driver.element.clicks, 1)
+        self.assertEqual(driver.find_calls, 1, "点击后异常不能继续换选择器重试")
+
+    def test_js_fallback_exception_is_not_retried(self) -> None:
+        """JS 兜底把定位与点击放在同一次调用里，抛错后不能整段重跑。"""
+        from selenium.common.exceptions import WebDriverException
+
+        class _Driver(_FakeDriver):
+            def __init__(self, state: _ScriptResult) -> None:
+                super().__init__(state)
+                self.find_element_raises = True
+                self.fallback_calls = 0
+
+            def execute_script(self, script: str, *args: Any) -> Any:
+                if "sels" in script:
+                    self.fallback_calls += 1
+                    raise WebDriverException("click may have happened")
+                return super().execute_script(script, *args)
+
+        driver = _Driver(_ScriptResult())
+        result = find_and_click_submit(driver, wait_url_change_timeout=0.4)
+        self.assertEqual(result, SUBMIT_UNKNOWN)
+        self.assertEqual(driver.fallback_calls, 1, "JS 提交兜底只能尝试一次")
 
 
 if __name__ == "__main__":

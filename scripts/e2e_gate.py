@@ -6,7 +6,7 @@ job 永远绿"。本脚本用 junit 报告的数字把这条路堵死。
 
 用法：pytest --junitxml=e2e-junit.xml ... && python scripts/e2e_gate.py e2e-junit.xml
      [--min-run N] [--require-file tests/test_webui_e2e.py]...
-退出码：0 通过 / 1 没真跑过任何用例（或某个 --require-file 那侧一条都没跑）
+退出码：0 通过 / 1 没真跑过任何用例（或某个 --require-file 有 skip/error）
       / 2 报告读不了（文件缺失或格式不对）。
 
 `--min-run` 只拦"整片 skip/error"。拦不住的是"一半被吞成 skip"：`tests/conftest.py` 会把
@@ -92,6 +92,12 @@ def check_required(path: Path, required: list[str]) -> list[str]:
                 f"FAIL: required file never ran: {want} ({why})\n"
                 "      tests/conftest.py degrades browser/driver failures to skip,"
                 " so this leg proves nothing about that file. Check the driver.")
+        elif skipped or errors:
+            problems.append(
+                f"FAIL: required file was not fully exercised: {want} "
+                f"(skipped={skipped}, errored={errors}, ran={ran}/{total})\n"
+                "      --require-file means zero skipped/errored cases, "
+                "not merely one run. Check the driver or the test downgrade.")
         else:
             print(f"OK: required file ran: {want} ({ran}/{total})")
     return problems
@@ -103,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-run", type=int, default=1)
     parser.add_argument("--require-file", action="append", default=[],
                         metavar="PATH",
-                        help="this file must contribute >=1 non-skipped testcase")
+                        help="this file must run every case with zero skip/error")
     args = parser.parse_args(argv)
 
     if not args.junit.exists():

@@ -27,7 +27,7 @@ import argparse
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 # v4.5 三拆的再导出：main() 用到的名字直接调用；带 noqa 的是 tests 直接引用
 # 的常量/类型函数，搬走会让 ``cli._START_AT_SLICE`` 这类既有接缝断掉
@@ -63,6 +63,23 @@ from . import distribution  # v3.2 投递分布在线纠正（默认关，--drif
 from . import quota  # v4.2 配额调度（默认关，--quota 开；设计稿 docs/design/DESIGN_quota_scheduling.md）
 from . import reverse_fill  # v3.2 真实答卷回放（--replay-file）
 from . import plan as alpha_plan  # v3.2 信度控制（--alpha-target）
+
+
+def _close_history_quietly(history_db: Any) -> None:
+    """关闭历史库；清理失败只留痕，不改变原退出码。"""
+    if history_db is None:
+        return
+    try:
+        history_db.close()
+    except Exception as exc:
+        raise_non_recoverable(exc)
+        print("  " + format_exc_log(exc, action="关闭历史库"))
+
+
+def _exit_with_history_close(history_db: Any, code: int) -> NoReturn:
+    """CLI 的统一出口：先收 SQLite，再抛 ``SystemExit``。"""
+    _close_history_quietly(history_db)
+    raise SystemExit(code)
 
 
 def _quit_quietly(driver) -> None:
@@ -414,12 +431,11 @@ def _run_batch_inner(
     # V2.3 命名整改（建议第四章）：用 RunState 集中管理批次状态,
     # 替代散落的 success/fail/unknown_count/is_interrupted/run_id 等局部变量
     # V2.6：GUI 传入自己的 state 时直接沿用 —— 它的 attempts_cap / run_id /
-    # success_count 已由 GUI 的续传对话框算好，不能被这里覆盖。
+    # success_count 已由 GUI 的续传对话框算好，不能被这里覆盖。0 是合法的
+    # “没有剩余尝试”，不能拿真值判断当成未设置，否则已耗尽的批次会重新跑一整批。
     caller_owned_state = state is not None
     if state is None:
         state = RunState(attempts_cap=attempts_cap)
-    elif not state.attempts_cap:
-        state.attempts_cap = attempts_cap
 
     # ---- V2：start_run（V2.4 续传时改为复用旧 run，不新建） ----
     if caller_owned_state:
@@ -902,7 +918,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.resume:
         if history_db is None:
             print("[resume] --resume 需要配合 -H/--history 指定 DB 路径")
-            sys.exit(2)
+            _exit_with_history_close(history_db, 2)
         prev = history_db.find_resumable_run(SURVEY_URL)
         if prev is None:
             print("[resume] 未找到 24h 内可恢复的未完成批次，按全新批次开始")
@@ -980,7 +996,7 @@ def main(argv: list[str] | None = None) -> None:
                 _lines = _qf.read().splitlines()
         except OSError as _qe:
             print(f"[queue] 读取 --url-file 失败: {type(_qe).__name__}: {_qe}")
-            sys.exit(2)
+            _exit_with_history_close(history_db, 2)
         for _ln in _lines:
             _line = _ln.strip()
             if not _line or _line.startswith("#"):
@@ -999,16 +1015,16 @@ def main(argv: list[str] | None = None) -> None:
             targets.append((_u, _count))
         if not targets:
             print("[error] --url-file 里没有任何有效 URL")
-            sys.exit(2)
+            _exit_with_history_close(history_db, 2)
     if len(targets) > 1 and args.resume:
         print("[error] --resume 只对一份问卷有意义，不能与 --url-file 队列同用")
-        sys.exit(2)
+        _exit_with_history_close(history_db, 2)
     if len(targets) > 1 and getattr(args, "replay_file", None):
         # 回放表是按"第 N 份 ↔ 第 N 行"对齐的，而每份问卷的 submission_index 都从 1
         # 重新开始 —— 多份问卷同用一张表会让它们各自都从第一行开始答，
         # 症状是"数据看起来重了一遍"，比报错难发现得多。
         print("[error] --replay-file 只对一份问卷有意义，不能与 --url-file 队列同用")
-        sys.exit(2)
+        _exit_with_history_close(history_db, 2)
 
     # ---------- v3.1：--start-at 预约开跑 ----------
     # 位置在所有校验之后、启动浏览器之前，两件事都由此成立：
@@ -1021,7 +1037,7 @@ def main(argv: list[str] | None = None) -> None:
         except KeyboardInterrupt:
             # 还没提交过任何一份，也没有浏览器要收尾：非零码退出，别让 cron 以为跑成了
             print("\n[预约] 等待开跑期间被中断 → 本次一份都没提交")
-            sys.exit(1)
+            _exit_with_history_close(history_db, 1)
 
     total_success = 0
     total_fail = 0
@@ -1058,7 +1074,7 @@ def main(argv: list[str] | None = None) -> None:
         # 收尾（status=interrupted），已完成份数 --resume 可续。
         print("\n[中断] 批次被 Ctrl+C 中断 → 非零码退出（已完成的份数在历史里，"
               "--resume 可续传）")
-        sys.exit(1)
+        _exit_with_history_close(history_db, 1)
     finally:
         # v4.5：begin_replay 的对称收尾。CLI 一次性进程本来会随退出带走
         # reverse_fill._session（进程级单例），但显式 end_replay 让 begin/end
@@ -1109,22 +1125,11 @@ def main(argv: list[str] | None = None) -> None:
         else:
             print("[history] --stats 需要配合 -H/--history 指定 DB 路径")
 
-    # ---------- V2：关闭 history DB ----------
-    if history_db is not None:
-        try:
-            history_db.close()
-        except OSError:
-            pass  # 清理：关闭失败不影响退出
-        except Exception as _e:
-            # 建议 5.3：Ctrl+C/SystemExit 必须上抛
-            raise_non_recoverable(_e)
-            pass  # 其他清理失败仍然忽略
-
     # 失败时以非零码退出，方便脚本判断成功/失败。
     # v4.1 修正：必须用累计值 total_fail —— 此前用的是循环残留变量 fail
     # （每轮 run_batch 覆盖），--url-file 队列里前几批失败、最后一批全成
     # 时退出码是 0，脚本侧误判整批成功。
-    sys.exit(0 if total_fail == 0 else 1)
+    _exit_with_history_close(history_db, 0 if total_fail == 0 else 1)
 
 
 if __name__ == "__main__":

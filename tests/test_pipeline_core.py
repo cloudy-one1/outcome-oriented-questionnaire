@@ -104,8 +104,12 @@ class FakeDriver:
 
     def execute_script(self, script: str, *_args: Any, **_kw: Any) -> Any:
         self.scripts.append(script)
-        if self._script_error is not None:
+        # body 存在性探测的故障只属于 Step 1；分页结构探测必须给出可信 JSON，
+        # 否则新的 fail-closed 契约会正确地把这些“单页 happy path”全部拦下。
+        if self._script_error is not None and "document.body != null" in script:
             raise self._script_error
+        if script.lstrip().startswith("var nodes ="):
+            return '{"pages": 0, "shown": 0, "lastVisible": false}'
         # Step 1 的 body 存在性探测用 WebDriverWait(3s) 轮询：返回假值会白等 3 秒，
         # 这里恒真让它一次通过（其余脚本探测都被 stages() 桩掉了）
         return True

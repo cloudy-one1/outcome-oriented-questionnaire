@@ -15,8 +15,9 @@ Step 7.5，本步在 Step 8 的位置上。
   1. **成功与否仍走同一套判定**。人点下去之后，判据是 `_wait_until_submit_effect`
      用的那同一个成功信号脚本（URL 变化或强文案），不另立标准 —— 否则"人提交的"
      那份会绕过三态判定，历史与统计就跟自动提交的那份不可比了。
-  2. **没人点就不是"未知"，是"没交"**。超时返回 ``SUBMIT_FAILED`` 而不是 UNKNOWN：
-     工具根本没点提交，平台上不会留下任何记录，把它算成"交了但没确认"是谎报。
+  2. **没人点才是"没交"**。只有点击监听器成功安装、整段等待可读，且没有观察到
+     提交点击或页面变化时，超时才返回 ``SUBMIT_FAILED``。监听器没装上、读数失败，
+     或已经点过但成功信号没出现，都只能返回 ``SUBMIT_UNKNOWN``。
   3. **停止优先**。等待期间 ``stop_check`` 一置位就抛 ``SubmissionAborted``（不提交、
      不计失败），人工介入锁在 ``finally`` 里必还 —— 与补漏轮同一条红线。
 """
@@ -37,7 +38,7 @@ from ..interactions._scripts import (
     submit_success_detect_script,
 )
 from ..interactions.submit import SELECTORS as SUBMIT_SELECTORS
-from ..models import SUBMIT_FAILED, SUBMIT_SUCCESS, SubmitOutcome
+from ..models import SUBMIT_FAILED, SUBMIT_SUCCESS, SUBMIT_UNKNOWN, SubmitOutcome
 from ..utils import ManualHoldLock
 
 # 等人的上限。比补漏轮的 300s 短一档：那边要"在一张读不懂的表单里找到题并答完"，
@@ -61,43 +62,88 @@ for (var i = 0; i < sels.length; i++) {
 return false;
 """
 
+# 人工提交与自动提交最大的区别是“点击可能已经发生，但成功信号没出现”。因此等待前
+# 先装一个捕获阶段监听器，只记录提交控件点击/表单提交，绝不代替人点击。监听器与
+# 读数都失败时不能证明“没人点”，超时只能落 UNKNOWN。
+_ARM_SUBMIT_WATCH_JS = """
+var sels = arguments[0];
+window.__wjxManualSubmitClicked = false;
+function _wjxManualSubmitTarget(el) {
+    if (!el || el.nodeType !== 1) return false;
+    for (var i = 0; i < sels.length; i++) {
+        try { if (el.matches(sels[i])) return true; } catch (_) {}
+    }
+    var txt = ((el.value || el.textContent || '') + '').replace(/\\s+/g, '').trim();
+    return txt === '提交' || txt === '确认提交' || txt === '提交问卷' || txt === 'Submit';
+}
+document.addEventListener('click', function(ev) {
+    var el = ev.target;
+    while (el && el !== document.body && el !== document.documentElement) {
+        if (_wjxManualSubmitTarget(el)) {
+            window.__wjxManualSubmitClicked = true;
+            return;
+        }
+        el = el.parentElement;
+    }
+}, true);
+document.addEventListener('submit', function() {
+    window.__wjxManualSubmitClicked = true;
+}, true);
+return true;
+"""
+_READ_SUBMIT_CLICKED_JS = """
+return !!(window.__wjxManualSubmitClicked === true);
+"""
+
 
 def _submitted(driver: Any, base_url: str | None, success_js: str,
-               veto_js: str) -> bool:
-    """人点下去之后页面有没有出现提交效果（与 ``_wait_until_submit_effect`` 同判据）。
+               veto_js: str) -> tuple[bool, bool]:
+    """返回 ``(是否确认成功, 是否观察到提交动作/页面变化)``。
 
-    v4.2：URL 变化同样先过负向信号否决 —— 跳到人机验证页 / 错误页不算"已提交"。
-    但这里**继续等**而不是收 unknown：人在场，可能正在完成验证，成功信号
-    随后就会出现；等满超时自然落回"没交"的 SUBMIT_FAILED。
+    URL 变化先过负向信号否决；被否决时不是成功，但“页面已经动过”必须留下来，
+    超时才能判 UNKNOWN，而不是谎称没人点提交。
     """
     try:
         cur = driver.current_url
     except TRANSIENT_DOM_EXCEPTIONS:
         # 点击瞬间页面正在跳转，这一轮读不到；下一轮再问
-        return False
-    if base_url is not None and cur != base_url:
+        return False, False
+    page_changed = base_url is not None and cur != base_url
+    if page_changed:
         try:
             if bool(driver.execute_script(success_js)):
-                return True
-            return not bool(driver.execute_script(veto_js))
+                return True, True
+            vetoed = bool(driver.execute_script(veto_js))
+            return (not vetoed), True
         except TRANSIENT_DOM_EXCEPTIONS:
-            return False
+            return False, True
         except Exception as _e:
             raise_non_recoverable(_e)
             print("  " + format_exc_log(
                 _e, action="人工提交：读提交效果", recovery="下一轮再问（不因此判失败）",
             ))
-            return False
+            return False, True
     try:
-        return bool(driver.execute_script(success_js))
+        return bool(driver.execute_script(success_js)), False
     except TRANSIENT_DOM_EXCEPTIONS:
-        return False
+        return False, False
     except Exception as _e:
         raise_non_recoverable(_e)
         print("  " + format_exc_log(
             _e, action="人工提交：读提交效果", recovery="下一轮再问（不因此判失败）",
         ))
-        return False
+        return False, False
+
+
+def _submit_clicked(driver: Any) -> bool | None:
+    """读点击监听器；``None`` 表示读数不可信，不能据此证明“没人点”。"""
+    try:
+        return bool(driver.execute_script(_READ_SUBMIT_CLICKED_JS))
+    except TRANSIENT_DOM_EXCEPTIONS:
+        return None
+    except Exception as exc:
+        raise_non_recoverable(exc)
+        return None
 
 
 def wait_for_manual_submit(
@@ -109,8 +155,9 @@ def wait_for_manual_submit(
 ) -> SubmitOutcome:
     """停在提交按钮前等人工点；返回**与自动提交同一种**三态结果。
 
-    :return: ``SUBMIT_SUCCESS`` 观察到提交效果；``SUBMIT_FAILED`` 等到超时也没人点
-             （即"这一份没有交出去"）
+    :return: ``SUBMIT_SUCCESS`` 观察到提交效果；``SUBMIT_FAILED`` 只有在点击监听器
+             正常工作、且没有观察到任何提交动作时，超时才表示“这一份没有交出去”；
+             其余不确定情况返回 ``SUBMIT_UNKNOWN``
     :raises SubmissionAborted: ``stop_check`` 置位 —— 不提交也不计失败
 
     v4.2 全面审查 P1-1：等待开始**之前**抓正文基线。问卷介绍写着"感谢您的参与"
@@ -133,6 +180,22 @@ def wait_for_manual_submit(
     base_text: str | None = None if _text_val is None else str(_text_val)
     success_js = submit_success_detect_script(base_text)
     veto_js = submit_redirect_veto_script()
+    watch_armed = False
+    try:
+        watch_armed = bool(driver.execute_script(
+            _ARM_SUBMIT_WATCH_JS, list(SUBMIT_SELECTORS)
+        ))
+    except TRANSIENT_DOM_EXCEPTIONS:
+        pass
+    except Exception as exc:
+        raise_non_recoverable(exc)
+        print("  " + format_exc_log(
+            exc, action="人工提交：安装点击监听器",
+            recovery="无法证明是否有人点击，超时将按 UNKNOWN 处理",
+        ))
+    if not watch_armed:
+        print("    [人工提交] 点击监听器未就绪 → 超时只能确认“结果未知”，"
+              "不能断言没人提交")
     print("  [人工提交] 已停在提交按钮前 —— 请在窗口里核对（要改的直接改），"
           f"由**你**点提交；最长等 {timeout:.0f}s，停止/Ctrl+C 可取消这一份")
     try:
@@ -143,16 +206,27 @@ def wait_for_manual_submit(
     lock.acquire()
     waited = 0.0
     next_progress = _PROGRESS_EVERY
+    saw_submit_action = False
+    click_read_failed = False
     try:
         while True:
             if stop_check is not None and stop_check():
                 print("    收到停止请求，这一份不提交（也没交上去）")
                 raise SubmissionAborted("人工提交等待期间收到停止请求")
 
-            if _submitted(driver, base_url, success_js, veto_js):
+            confirmed, page_changed = _submitted(driver, base_url, success_js, veto_js)
+            clicked = _submit_clicked(driver)
+            if clicked is None:
+                click_read_failed = True
+            saw_submit_action = saw_submit_action or page_changed or bool(clicked)
+            if confirmed:
                 print(f"    [人工提交] 已观察到提交效果（等了 {waited:.0f}s）")
                 return SUBMIT_SUCCESS
             if waited >= timeout:
+                if saw_submit_action or not watch_armed or click_read_failed:
+                    print(f"    [人工提交] 等满 {timeout:.0f}s，可能已提交但未确认结果 "
+                          "→ 计为 UNKNOWN（保守计入失败）")
+                    return SUBMIT_UNKNOWN
                 print(f"    [人工提交] 等满 {timeout:.0f}s 没有点击 → "
                       "计本轮失败（这一份**没有交出去**，平台上不留记录）")
                 return SUBMIT_FAILED

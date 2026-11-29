@@ -20,6 +20,7 @@ import pytest
 
 from src.interactions import _relocate as R
 from src.interactions import _scripts as S
+from src.pipeline_stages import manual_submit as M
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +385,8 @@ def _script_cases() -> dict[str, str]:
         "submit_button_fallback_script__noargs": S.submit_button_fallback_script(),
         "submit_success_detect_script__noargs": S.submit_success_detect_script(),
         "submit_redirect_veto_script__noargs": S.submit_redirect_veto_script(),
+        "manual_submit_watch__noargs": M._ARM_SUBMIT_WATCH_JS,
+        "manual_submit_clicked_read__noargs": M._READ_SUBMIT_CLICKED_JS,
         "install_alert_recorder_script__noargs": S.install_alert_recorder_script(),
         "read_blocked_alerts_script__noargs": S.read_blocked_alerts_script(),
         # v4.4 降级定位层（_relocate.py）：共享事件链 + 两腿定位 + 三个 relocated 脚本

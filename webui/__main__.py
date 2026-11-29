@@ -70,7 +70,13 @@ def main(argv: list[str] | None = None) -> int:
         return run(session, service, port=args.port,
                    open_browser=args.open_browser)
     finally:
-        service.close_db()
+        # 关库前先叫停并等 worker 收尾：否则 run_batch 还在写 SQLite，主线程已经把
+        # 连接关掉；Ctrl-C 与页面 shutdown 都必须走这一条路径。
+        try:
+            service.request_stop()
+            service.wait_for_run()
+        finally:
+            service.close_db()
 
 
 def _reap_orphans(service: Any) -> None:

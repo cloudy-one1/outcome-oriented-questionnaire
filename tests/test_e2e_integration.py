@@ -814,6 +814,39 @@ def test_manual_submit_recognises_a_real_human_click_with_the_shared_verdict(dri
     )
 
 
+def test_manual_submit_click_without_success_signal_is_unknown(driver):
+    """真 DOM 里点过但成功信号没出现：只能判 UNKNOWN，不能谎称没人交。"""
+    from src.interactions.submit import SUBMIT_UNKNOWN
+    from src.pipeline_stages.manual_submit import wait_for_manual_submit
+    from src.utils import ManualHoldLock
+
+    # 等人工提交监听器装上以后再“点”一下；用独立假按钮避免 mock 页真实提交成功。
+    driver.execute_script("""
+        var btn = document.createElement('input');
+        btn.type = 'button';
+        btn.id = 'divSubmit';
+        btn.value = '提交';
+        btn.addEventListener('click', function(ev) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+        }, false);
+        document.body.appendChild(btn);
+        window.__manualClickTimer = setInterval(function() {
+            if (window.__wjxManualSubmitClicked === false) {
+                clearInterval(window.__manualClickTimer);
+                btn.click();
+            }
+        }, 50);
+        return true;
+    """)
+
+    result = wait_for_manual_submit(driver, ManualHoldLock(), timeout=2.0)
+    driver.execute_script("clearInterval(window.__manualClickTimer);")
+
+    assert result == SUBMIT_UNKNOWN
+    assert driver.execute_script("return window.__submitClicks;") == 0
+
+
 def test_submit_does_not_reclick_when_page_is_busy(driver):
     """点击后页面跳转期间读 current_url 抛错，绝不能导致重新点击。
 

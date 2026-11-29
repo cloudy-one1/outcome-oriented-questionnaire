@@ -18,7 +18,6 @@ from ._common import (
     By,
     format_exc_log,
     gaussian_seconds,
-    js_execute_retry,
     raise_non_recoverable,
 )
 from ..models import SUBMIT_FAILED, SUBMIT_SUCCESS, SUBMIT_UNKNOWN, SubmitOutcome
@@ -60,37 +59,69 @@ __all__ = [
 SELECTORS: list[str] = list(SUBMIT_SELECTORS)
 
 
-@js_execute_retry(max_attempts=3, initial_delay=0.15)
-def _click_submit_button(driver: Any) -> bool:
-    """定位并点击提交按钮；返回是否已点击。
+def _click_submit_button(driver: Any) -> bool | None:
+    """定位并点击提交按钮。
 
-    本函数**只负责点击**，可安全重试；点击后的效果确认必须留在外面。
-    此前 ``find_and_click_submit`` 整体被 ``js_execute_retry`` 包住，
-    ``btn.click()`` 之后的等待一旦抛 ``WebDriverException``（例如提交导致页面
-    跳转使 ``driver.current_url`` 短暂不可用）就会**重新点一次提交按钮**，
-    造成同一份问卷被重复提交。
+    ``True``：点击调用正常返回；``False``：能确定没有点击；
+    ``None``：点击调用抛错，效果可能已经发生。``None`` 只能交给提交效果等待，
+    绝不能换选择器或 JS 再点一次。
     """
     # (a) 先尝试 Selenium 原生定位
     for sel in SELECTORS:
         try:
             btn = driver.find_element(By.CSS_SELECTOR, sel)
+        except TRANSIENT_DOM_EXCEPTIONS:
+            continue
+        except Exception as exc:
+            raise_non_recoverable(exc)
+            continue
+        try:
             driver.execute_script(
                 "arguments[0].scrollIntoView({behavior:'instant',block:'center'});",
                 btn,
             )
-            time.sleep(gaussian_seconds(0.18, 0.04, 0.08, 0.4))
-            btn.click()
-            return True
         except TRANSIENT_DOM_EXCEPTIONS:
-            # DOM 失败换选择器重试是合理动作；数据契约/编程错误不吞
             continue
-        except Exception as _e:
-            # Ctrl+C/SystemExit 必须上抛
-            raise_non_recoverable(_e)
+        except Exception as exc:
+            raise_non_recoverable(exc)
             continue
+        time.sleep(gaussian_seconds(0.18, 0.04, 0.08, 0.4))
+        try:
+            btn.click()
+        except TRANSIENT_DOM_EXCEPTIONS as exc:
+            raise_non_recoverable(exc)
+            print("  " + format_exc_log(
+                exc, action="提交按钮点击",
+                recovery="点击效果未知，只等待结果，不重试点击",
+            ))
+            return None
+        except Exception as exc:
+            raise_non_recoverable(exc)
+            print("  " + format_exc_log(
+                exc, action="提交按钮点击",
+                recovery="点击效果未知，只等待结果，不重试点击",
+            ))
+            return None
+        return True
 
-    # (b) Selenium 定位全部失败 → JS 兜底（详见 _scripts.submit_button_fallback_script）
-    return bool(driver.execute_script(submit_button_fallback_script()))
+    # (b) Selenium 定位全部失败 → JS 兜底。脚本把定位与点击放在同一次调用里，
+    # 因而 execute_script 抛错时无法证明点击没发生，与原生 click 同样按未知处理。
+    try:
+        return bool(driver.execute_script(submit_button_fallback_script()))
+    except TRANSIENT_DOM_EXCEPTIONS as exc:
+        raise_non_recoverable(exc)
+        print("  " + format_exc_log(
+            exc, action="JS 提交兜底点击",
+            recovery="点击效果未知，只等待结果，不重试点击",
+        ))
+        return None
+    except Exception as exc:
+        raise_non_recoverable(exc)
+        print("  " + format_exc_log(
+            exc, action="JS 提交兜底点击",
+            recovery="点击效果未知，只等待结果，不重试点击",
+        ))
+        return None
 
 
 def _read_body_text(driver: Any) -> str | None:
@@ -117,7 +148,8 @@ def find_and_click_submit(driver: Any, *, wait_url_change_timeout: float = 6.0) 
     转换（见 ``submit_success_detect_script``）。
     """
     baseline_text = _read_body_text(driver)
-    if not _click_submit_button(driver):
+    clicked = _click_submit_button(driver)
+    if clicked is False:
         return SUBMIT_FAILED
     return _wait_until_submit_effect(
         driver, wait_url_change_timeout, baseline_text=baseline_text

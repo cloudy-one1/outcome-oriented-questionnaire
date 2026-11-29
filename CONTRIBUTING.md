@@ -48,7 +48,7 @@ pip install -e .                                    # 之后可直接用 wjx-fil
   手改那一块会在 `--check` 处变红。
 - **E2E 是阻塞的**。`scripts/e2e_gate.py` 会数 junit 里的实际执行条数 —— 驱动没起来
   导致整片 skip 也照样是绿，那条就是堵这个洞的。两个 `--require-file` 堵的是另一半：
-  全局计数看得见"作答那批跑了"，看不见"新宿主那批全被吞成 skip"，两边各自点名、缺一即红。
+  点名文件只要出现一条 skip/error 就红，不再接受“至少跑过一条”的部分验证。
   只跑离线套件不算验过。
 - **`src/` + `webui/` + 入口里不许新增 `# type: ignore` / `# pyright:`**，现存条目登记在
   `tests/test_ci_guards.py` 的 `BASELINE` 里、只准变小。

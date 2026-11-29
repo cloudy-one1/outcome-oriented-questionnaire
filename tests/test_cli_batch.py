@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src import cli
 from src.exceptions import SubmissionAborted
 from src.history import SubmissionHistory
+from src.models import RunState
 
 SURVEY_URL = "https://example.com/survey"
 
@@ -173,6 +174,18 @@ class TestRunBatchSmoke(unittest.TestCase):
                 cli.run_batch(SURVEY_URL, 3, history_db=db)
             row = db._query_one("SELECT * FROM runs")
         self.assertEqual(row["status"], "interrupted")
+
+    def test_caller_owned_zero_attempt_cap_is_not_reset(self) -> None:
+        """宿主算好的 0 次剩余尝试是合法值，不能被引擎重新算成整批份数。"""
+        state = RunState(attempts_cap=0, total_target=5, resume_start_idx=6)
+        with mock.patch("src.browser.create_driver",
+                        side_effect=_fake_driver_factory), \
+             mock.patch("src.utils.human_pause", return_value=0.0), \
+             mock.patch("src.pipeline.run_one_submission") as run_one:
+            success, fail = cli.run_batch(SURVEY_URL, 5, state=state)
+        self.assertEqual((success, fail), (0, 0))
+        self.assertEqual(state.attempts_cap, 0)
+        run_one.assert_not_called()
 
     def test_resume_reuses_run_and_accumulates_counts(self) -> None:
         """续传：复用旧 runs 行（不新建）、失败计数绝对累计、结束状态 finished。"""
