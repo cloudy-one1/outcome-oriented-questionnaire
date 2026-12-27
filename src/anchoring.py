@@ -156,12 +156,25 @@ def lookup_weight_entry(q: dict, cfg: dict | None = None) -> dict | None:
     if not source:
         return None
 
+    exact = []
+    similar = []
     for entry in source.values():
         if not isinstance(entry, dict):
             continue
         anchor = entry.get("anchor")
         if anchor and anchor_matches_question(anchor, q):
-            return entry
+            if normalize_title(anchor["title"]) == normalize_title(q.get("title")):
+                exact.append(entry)
+            else:
+                similar.append(entry)
+    candidates = exact or similar
+    if candidates:
+        if len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if candidate.get("choice_labels") and candidate["choice_labels"] != q.get("choice_labels"):
+            return None
+        return candidate
 
     by_number = _entry_at_number(source, q.get("q"))
     if by_number is not None and not by_number.get("anchor"):

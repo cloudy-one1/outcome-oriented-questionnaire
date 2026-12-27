@@ -65,9 +65,47 @@ return false;
 # 人工提交与自动提交最大的区别是“点击可能已经发生，但成功信号没出现”。因此等待前
 # 先装一个捕获阶段监听器，只记录提交控件点击/表单提交，绝不代替人点击。监听器与
 # 读数都失败时不能证明“没人点”，超时只能落 UNKNOWN。
-_ARM_SUBMIT_WATCH_JS = """
+_ARM_SUBMIT_WATCH_JS = r"""
 var sels = arguments[0];
 window.__wjxManualSubmitClicked = false;
+var fields = arguments[1] || {};
+var snapshot = null;
+if (window.__wjxEndManualWatch) window.__wjxEndManualWatch();
+function capture() {
+    window.__wjxManualSubmitClicked = true;
+    snapshot = {};
+    for (var q of Object.keys(fields)) {
+        if (!/^\d+$/.test(q)) continue;
+        var key = 'q' + q, kind = fields[q];
+        var named = Array.from(document.getElementsByName(key));
+        if (kind === 'text') {
+            var inputs = named.length ? named : [document.getElementById(key)];
+            if (inputs.length === 1 && inputs[0] && !inputs[0].disabled &&
+                inputs[0].matches('textarea,input[type="text"],input[type="tel"],input[type="email"],input[type="number"]')) {
+                snapshot[q] = inputs[0].value;
+            }
+            continue;
+        }
+        if (kind === 'dropdown') {
+            if (named.length !== 1 || !named[0].matches('select:not([multiple]):enabled')) continue;
+            var value = named[0].value;
+            if (/^-?\d+$/.test(value)) snapshot[q] = [Number(value)];
+            else if (allowText) snapshot[q] = value;
+            continue;
+        }
+        var matrix = kind === 'matrix' || kind === 'matrix_single';
+        var nodes = matrix ? Array.from(document.querySelectorAll(
+            'input[type="radio"][name^="' + key + '_"]')) :
+            named.filter(el => el.type === (kind === 'multi' ? 'checkbox' : 'radio'));
+        if (!nodes.length || nodes.some(el => el.disabled)) continue;
+        var chosen = nodes.filter(el => el.checked);
+        if (chosen.some(el => !/^-?\d+$/.test(el.value))) continue;
+        if (matrix && (new Set(nodes.map(el => el.name)).size !== chosen.length ||
+                       chosen.some(el => !/^q\d+_\d+$/.test(el.name)))) continue;
+        snapshot[q] = chosen.map(el => Number(el.value));
+    }
+}
+var allowText = !!arguments[2];
 function _wjxManualSubmitTarget(el) {
     if (!el || el.nodeType !== 1) return false;
     for (var i = 0; i < sels.length; i++) {
@@ -76,19 +114,24 @@ function _wjxManualSubmitTarget(el) {
     var txt = ((el.value || el.textContent || '') + '').replace(/\\s+/g, '').trim();
     return txt === '提交' || txt === '确认提交' || txt === '提交问卷' || txt === 'Submit';
 }
-document.addEventListener('click', function(ev) {
+function watchClick(ev) {
     var el = ev.target;
     while (el && el !== document.body && el !== document.documentElement) {
         if (_wjxManualSubmitTarget(el)) {
-            window.__wjxManualSubmitClicked = true;
+            capture();
             return;
         }
         el = el.parentElement;
     }
-}, true);
-document.addEventListener('submit', function() {
-    window.__wjxManualSubmitClicked = true;
-}, true);
+}
+document.addEventListener('click', watchClick, true);
+document.addEventListener('submit', capture, true);
+window.__wjxEndManualWatch = function () {
+    document.removeEventListener('click', watchClick, true);
+    document.removeEventListener('submit', capture, true);
+    delete window.__wjxEndManualWatch;
+    return snapshot;
+};
 return true;
 """
 _READ_SUBMIT_CLICKED_JS = """
@@ -152,6 +195,10 @@ def wait_for_manual_submit(
     *,
     stop_check: Callable[[], bool] | None = None,
     timeout: float = MANUAL_SUBMIT_TIMEOUT,
+    history_db: Any = None,
+    run_id: int | None = None,
+    submission_index: int | None = None,
+    no_record_text: bool = True,
 ) -> SubmitOutcome:
     """停在提交按钮前等人工点；返回**与自动提交同一种**三态结果。
 
@@ -181,9 +228,16 @@ def wait_for_manual_submit(
     success_js = submit_success_detect_script(base_text)
     veto_js = submit_redirect_veto_script()
     watch_armed = False
+    fields: dict[str, str] = {}
+    if history_db is not None and run_id is not None and submission_index is not None:
+        try:
+            fields = history_db.manual_fields(run_id, submission_index, no_record_text)
+        except Exception as exc:
+            raise_non_recoverable(exc)
+            print("    [人工提交] 无法读取题目清单，保留填写时记录")
     try:
         watch_armed = bool(driver.execute_script(
-            _ARM_SUBMIT_WATCH_JS, list(SUBMIT_SELECTORS)
+            _ARM_SUBMIT_WATCH_JS, list(SUBMIT_SELECTORS), fields, not no_record_text
         ))
     except TRANSIENT_DOM_EXCEPTIONS:
         pass
@@ -210,10 +264,7 @@ def wait_for_manual_submit(
     click_read_failed = False
     try:
         while True:
-            if stop_check is not None and stop_check():
-                print("    收到停止请求，这一份不提交（也没交上去）")
-                raise SubmissionAborted("人工提交等待期间收到停止请求")
-
+            stopping = stop_check is not None and stop_check()
             confirmed, page_changed = _submitted(driver, base_url, success_js, veto_js)
             clicked = _submit_clicked(driver)
             if clicked is None:
@@ -222,6 +273,12 @@ def wait_for_manual_submit(
             if confirmed:
                 print(f"    [人工提交] 已观察到提交效果（等了 {waited:.0f}s）")
                 return SUBMIT_SUCCESS
+            if stopping:
+                if saw_submit_action or not watch_armed or click_read_failed:
+                    print("    收到停止请求，无法排除已经提交，请核对接收记录")
+                    return SUBMIT_UNKNOWN
+                print("    收到停止请求，这一份不提交")
+                raise SubmissionAborted("人工提交等待期间收到停止请求")
             if waited >= timeout:
                 if saw_submit_action or not watch_armed or click_read_failed:
                     print(f"    [人工提交] 等满 {timeout:.0f}s，可能已提交但未确认结果 "
@@ -237,3 +294,14 @@ def wait_for_manual_submit(
             waited += _POLL
     finally:
         lock.release()
+        if watch_armed:
+            try:
+                values = driver.execute_script(
+                    "return window.__wjxEndManualWatch ? window.__wjxEndManualWatch() : null;")
+                if history_db is not None and fields and isinstance(values, dict) and values:
+                    history_db.save_manual_answers(run_id, submission_index, values, no_record_text)
+                elif fields and saw_submit_action:
+                    print("    [人工提交] 提交时页面不可回读，保留未核实标记")
+            except Exception:
+                # Never repeat a completed submission because an optional read failed.
+                print("    [人工提交] 无法保存页面读数，保留填写时记录")

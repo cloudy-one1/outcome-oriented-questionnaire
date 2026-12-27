@@ -33,7 +33,7 @@
   var lastLogLine = 0;
   var stream = null;
   var fieldTimers = {};
-  var weightTimer = null;
+  var selectedRun = null;
   var runsLoaded = false;
   var tableSig = "";
   var shownConfirmId = null;
@@ -88,14 +88,16 @@
   }
 
   function sendField(name, value) {
-    api("/api/field", { name: name, value: value })
-      .then(function (r) { render(r.state); })
-      .catch(fail);
+    edits = edits.catch(function () {}).then(function () {
+      return api("/api/field", { name: name, value: value });
+    }).then(function (r) { render(r.state); });
+    edits.catch(fail);
   }
 
   function queueField(name, value) {
     var wait = name === "url" ? 400 : 0;
     clearTimeout(fieldTimers[name]);
+    $("preset-preview").hidden = true;
     if (!wait) { sendField(name, value); return; }
     fieldTimers[name] = setTimeout(function () { sendField(name, value); }, wait);
   }
@@ -162,6 +164,11 @@
     els["line-count"].textContent = state.log_lines + " lines";
     els["table-meta"].textContent = state.questions
       ? state.questions + " 题" : "未探测";
+    $("preset-status").textContent = (state.pending_config || []).length ?
+      " 待匹配 " + state.pending_config.map(function (i) {
+        return "Q" + i + " " + ((state.pending_reasons || {})[i] || "请核对预设");
+      }).join("，") : "";
+    paintAttempts(state.attempts);
     if (state.table) { renderTable(state.table); }
     paintConfirm(state.confirms);
     if (wasRunning && !state.running) { retireRuns(); }
@@ -181,6 +188,9 @@
     setIfDifferent(els["no-record-text"], form.no_record_text);
     setIfDifferent(els["manual-submit"], form.manual_submit);
     setIfDifferent(els["quota"], form.quota);
+    $("budget-label").hidden = !form.quota;
+    $("max-attempts").placeholder = "默认 " + (2 * form.count);
+    setIfDifferent($("max-attempts"), form.max_attempts);
     setIfDifferent(els["fallback-locate"], form.fallback_locate);
     if (els.browser.options.length === 0) {
       ["edge", "chrome"].forEach(function (b) {
@@ -217,7 +227,7 @@
     els["file-import"].disabled = !avail.config_io || running;
     els["btn-export"].disabled = !avail.config_io;
     els["btn-save-default"].disabled = !avail.config_io;
-    els["btn-run"].disabled = running;
+    els["btn-run"].disabled = running || busy.indexOf("detect") >= 0;
     els["btn-stop"].disabled = !running;
     if (!avail.config_io) {
       showNote("未加载 src/config_io：配置导入/导出不可用。");
@@ -230,13 +240,18 @@
     rollNumber(els["ok-count"], c.success);
     rollNumber(els["fail-count"], c.fail);
     els.rounds.textContent = c.round + " / " + c.total;
-    var pct = c.total ? (c.round / c.total * 100) : 0;
+    var pct = c.total ? Math.min(100, c.round / c.total * 100) : 0;
     els.pct.textContent = pct.toFixed(1) + "%";
     els["progress-fill"].style.width = Math.min(100, pct) + "%";
     els.progress.setAttribute("aria-valuenow", String(Math.round(pct)));
   }
 
-  function paintProgress(p) { paintCounts({
+  function paintAttempts(a) {
+    $("attempt-count").textContent = a && a.limit ?
+      "尝试 " + a.used + " / " + a.limit + " · 未知 " + a.unknown + "（计入失败）" : "";
+  }
+
+  function paintProgress(p) { paintAttempts(p.attempts); paintCounts({
     success: p.success, fail: p.fail, round: p.round, total: p.total
   }); }
 
@@ -270,6 +285,13 @@
     setTimeout(finish, DUR_BASE + 80);
   }
 
+  var tableStructure;
+  function rowCaption(row) {
+    var text = (row.title || "Q" + row.q) + " · " + (row.source || "默认");
+    return Array.isArray(row.choices) && row.choices.length
+      ? text + " · " + row.choices.join(" / ") : text;
+  }
+
   function renderTable(rows) {
     // 同一张表不重建。表是"服务端推什么就长什么样"，而服务端在一批事件里会推两次
     // 同样的行（探测的 questions 事件 + 紧随其后的 state 快照）：重建会吃掉焦点与
@@ -277,11 +299,25 @@
     var sig = "";
     for (var n = 0; n < rows.length; n++) {
       var r = rows[n];
-      sig += "\u0001" + [r.q, r.type, r.n, r.label, r.text].join("\u0002");
+      sig += "\u0001" + [r.q, r.type, r.n, r.label, r.text, r.source, r.title, JSON.stringify(r.choices)].join("\u0002");
     }
     if (sig === tableSig) { return; }
     tableSig = sig;
+    $("preset-preview").hidden = true;
     var body = els["table-body"];
+    var structure = JSON.stringify(rows.map(function (row) {
+      return [row.q, row.type, row.n, row.label, row.title, row.choices];
+    }));
+    if (structure === tableStructure) {
+      rows.forEach(function (row, i) {
+        var line = body.children[i];
+        var input = line.querySelector("input");
+        if (!input.dataset.dirty) { input.value = row.text || ""; }
+        line.querySelector("small").textContent = rowCaption(row);
+      });
+      return;
+    }
+    tableStructure = structure;
     body.textContent = "";
     els["table-empty"].hidden = rows.length > 0;
     var staggered = rows.length <= STAGGER_MAX && !reduced();
@@ -309,7 +345,14 @@
       input.value = row.text || "";
       input.dataset.q = String(row.q);
       input.setAttribute("aria-label", "第 " + row.q + " 题权重");
+      input.addEventListener("input", function () {
+        input.dataset.dirty = "true";
+        $("preset-preview").hidden = true;
+      });
       input.addEventListener("change", onWeightEdit);
+      var caption = document.createElement("small");
+      caption.textContent = rowCaption(row);
+      inputCell.appendChild(caption);
       inputCell.appendChild(input);
       line.appendChild(inputCell);
       body.appendChild(line);
@@ -333,19 +376,21 @@
     return t;
   }
 
+  var edits = Promise.resolve();
   function onWeightEdit(ev) {
     var texts = {};
-    els["table-body"].querySelectorAll("input[data-q]").forEach(function (input) {
-      texts[input.dataset.q] = input.value;
+    var field = ev.target;
+    var value = field.value;
+    texts[field.dataset.q] = value;
+    edits = edits.catch(function () {}).then(function () {
+      return api("/api/weights", {texts: texts});
+    }).then(function (r) {
+      if (field.value === value) { delete field.dataset.dirty; }
+      render(r.state);
     });
-    clearTimeout(weightTimer);
-    var touched = ev.target;
-    weightTimer = setTimeout(function () {
-      api("/api/weights", { texts: texts })
-        .then(function (r) { render(r.state); showNote(""); })
-        .catch(function (err) { touched.style.borderColor = "#b3261e"; fail(err); });
-    }, 150);
+    edits.catch(fail);
   }
+
 
   // ------------------------------------------------------------ 日志
 
@@ -410,6 +455,10 @@
     }
     if (shownConfirmId === first.id) { return; }
     shownConfirmId = first.id;
+    var resume = first.title === "断点续传";
+    $("confirm-new").hidden = !resume;
+    els["confirm-yes"].textContent = resume ? "继续上次" : "确定";
+    els["confirm-yes"].disabled = resume && first.message.indexOf("不可续传") >= 0;
     els["confirm-title"].textContent = first.title;
     els["confirm-message"].textContent = first.message;
     if (!dlg.open) { dlg.showModal(); }
@@ -464,7 +513,56 @@
       : "空库";
   }
 
+  var pendingReview = null;
+  var detailVersion = 0;
+  function renderReview(runId, summary) {
+    var pending = summary.pending;
+    var panel = $("replay-review");
+    panel.hidden = !pending;
+    pendingReview = null;
+    if (pending) {
+      var enabled = pending.status === "interrupted" || pending.status === "failed";
+      var label = "批次 #" + runId + " · 第 " + pending.attempt + " 次尝试 · 数据第 " +
+        pending.source_row + " 行";
+      $("review-pending").textContent = label + (enabled ? " 待核对" : " · 请等待批次停止并刷新");
+      $("review-success").disabled = $("review-failed").disabled = !enabled;
+      if (enabled) { pendingReview = {runId:runId, label:label, pending:pending}; }
+    }
+    $("review-log").textContent = (summary.reviews || []).map(function (r) {
+      return r.reviewed_at + " UTC · 第 " + r.submission_index + " 次尝试（数据第 " +
+        r.source_row + " 行）人工核对：" + outcomeNames[r.previous_status] + " → " +
+        outcomeNames[r.decision];
+    }).join("，");
+  }
+
+  function reviewReplay(decision) {
+    var item = pendingReview;
+    if (!item || item.runId !== selectedRun) { return; }
+    var action = decision === "success" ? "记为成功并计入已完成行" : "记为失败并保留该行";
+    if (!window.confirm(item.label + "。已查验接收记录，确认" + action + "？核对结论不能重复修改。")) {
+      return;
+    }
+    $("review-success").disabled = $("review-failed").disabled = true;
+    api("/api/history/review", {run_id:item.runId, attempt:item.pending.attempt,
+      source_row:item.pending.source_row, decision:decision, confirmed:true}).then(function () {
+        if (item.runId !== selectedRun) { runsLoaded = false; return; }
+        return loadRuns().then(function () {
+          var line = document.querySelector('.run-row[data-id="' + item.runId + '"]');
+          if (line) { selectRun(item.runId, line); }
+        });
+      }).catch(function (err) {
+        setPurgeNote("核对失败，请刷新历史。" + err.message, "fail");
+      });
+  }
+
   function renderRuns(runs) {
+    detailVersion++;
+    renderReview(null, {});
+    selectedRun = null;
+    $("export-selected").disabled = true;
+    $("attempt-summary").textContent = "";
+    $("attempt-list").textContent = "";
+    renderAnswers([]);
     var body = els["runs-body"];
     body.textContent = "";
     els["runs-empty"].hidden = runs.length > 0;
@@ -473,6 +571,7 @@
     runs.forEach(function (run, i) {
       var line = document.createElement("div");
       line.className = "table-row run-row";
+      line.dataset.id = run.id;
       line.setAttribute("role", "row");
       if (staggered) { line.style.animationDelay = (i * STAGGER) + "ms"; }
       line.appendChild(cell("cell-id", String(run.id)));
@@ -492,14 +591,33 @@
     });
   }
 
+  var outcomeNames = {success:"成功", failed:"失败", unknown:"未知", unrecorded:"未记录"};
   function selectRun(runId, row) {
+    selectedRun = runId;
+    var version = ++detailVersion;
+    renderReview(null, {});
+    $("attempt-summary").textContent = $("attempt-list").textContent = "";
+    $("manual-note").hidden = true;
+    $("export-selected").disabled = false;
     els["view-history"].querySelectorAll(".run-row").forEach(function (n) {
       n.setAttribute("aria-selected", n === row ? "true" : "false");
     });
     els["ans-meta"].textContent = "读取中…";
     els["answers-body"].textContent = "";
-    api("/api/history/answers?run_id=" + encodeURIComponent(runId))
-      .then(function (r) { renderAnswers(r.answers || []); })
+    api("/api/history/answers?run_id=" + encodeURIComponent(runId) +
+        ($("success-only").checked ? "&success_only=1" : ""))
+      .then(function (r) {
+        if (runId !== selectedRun || version !== detailVersion) { return; }
+        renderReview(runId, r.summary || {});
+        var summary = r.summary || {}, totals = summary.totals, results = summary.statuses || {};
+        $("attempt-summary").textContent = totals && Object.keys(results).length ?
+          "成功 " + totals.success + " · 失败 " + totals.failed + " · 未知 " + totals.unknown +
+          (summary.reason === "exhausted" ? " · 上限耗尽，目标未达成" : "") : "没有逐次记录，无法拆分";
+        $("attempt-list").textContent = Object.keys(results).map(function (idx) {
+          return "#" + idx + " " + outcomeNames[results[idx]];
+        }).join("，");
+        renderAnswers(r.answers || []);
+      })
       .catch(function (err) {
         els["ans-meta"].textContent = "";
         setPurgeNote("读明细失败：" + (err.message || err), "fail");
@@ -507,6 +625,9 @@
   }
 
   function renderAnswers(answers) {
+    $("manual-note").hidden = !answers.some(function (a) {
+      return a.answer_source === "manual_observed" || a.answer_source === "manual_unverified";
+    });
     els["answers-empty"].hidden = answers.length > 0;
     els["ans-meta"].textContent = answers.length
       ? answers.length + " 条" : "无明细";
@@ -518,7 +639,15 @@
       line.className = "table-row ans-row";
       line.setAttribute("role", "row");
       if (staggered) { line.style.animationDelay = (i * STAGGER) + "ms"; }
-      line.appendChild(cell("cell-n", String(a.submission_index)));
+      line.appendChild(cell("cell-n", String(a.submission_index) + " " +
+        (outcomeNames[a.final_status] || "未记录")));
+      if (a.answer_source === "manual_observed") {
+        line.title = "人工提交时页面读数，未核对接收方存档";
+        line.firstChild.textContent += "†";
+      } else if (a.answer_source === "manual_unverified") {
+        line.title = "填写时记录，人工提交的最终值未核实";
+        line.firstChild.textContent += "*";
+      }
       line.appendChild(cell("cell-id", "Q" + a.question_number));
       line.appendChild(cell("cell-mono", a.question_type || ""));
       line.appendChild(cell("cell-mono", a.options_selected || ""));
@@ -538,9 +667,11 @@
     return plain ? plain[1] : "";
   }
 
-  function downloadCsv(kind) {
+  function downloadCsv(kind, runId) {
     setPurgeNote("正在导出 " + kind + " …", "busy");
-    fetch("/api/history/export?kind=" + encodeURIComponent(kind))
+    fetch("/api/history/export?kind=" + encodeURIComponent(kind) +
+          (runId ? "&run_id=" + encodeURIComponent(runId) : "") +
+          (kind === "answers" && $("success-only").checked ? "&success_only=1" : ""))
       .then(function (resp) {
         if (!resp.ok) {
           return resp.json().catch(function () { return {}; })
@@ -606,6 +737,33 @@
   // ------------------------------------------------------------ 动作
 
   function bindActions() {
+    $("review-success").addEventListener("click", function () { reviewReplay("success"); });
+    $("review-failed").addEventListener("click", function () { reviewReplay("failed"); });
+    $("preview-preset").addEventListener("click", function () {
+      edits.then(function () { return api("/api/config/export", {name:"preview"}); })
+        .then(function (doc) {
+          $("preset-json").textContent = JSON.stringify(doc.config, null, 2);
+          $("preset-preview").hidden = false;
+          $("preset-preview").open = true;
+        }).catch(fail);
+    });
+    $("confirm-new").addEventListener("click", function () { answerConfirm("new"); });
+    $("max-attempts").addEventListener("change", function () {
+      sendField("max_attempts", this.value);
+    });
+    $("success-only").addEventListener("change", function () {
+      if (selectedRun) { selectRun(selectedRun, document.querySelector(".run-row[aria-selected=true]")); }
+    });
+    $("export-selected").addEventListener("click", function () {
+      if (selectedRun) { downloadCsv("answers", selectedRun); }
+    });
+    $("clear-preset").addEventListener("click", function () {
+      if (window.confirm("清除导入预设和已编辑值，恢复默认规则？")) {
+        $("preset-preview").hidden = true;
+        api("/api/config/import", {content:'{"config":{}}', clear:true})
+          .then(function (r) { render(r.state); }).catch(fail);
+      }
+    });
     els.url.addEventListener("change", function () { queueField("url", els.url.value); });
     els.url.addEventListener("blur", function () { queueField("url", els.url.value); });
     els.count.addEventListener("change", function () { queueField("count", els.count.value); });
@@ -629,20 +787,29 @@
 
     els["btn-detect"].addEventListener("click", function () {
       showNote("");
-      api("/api/detect", {}).then(function (r) { render(r.state); }).catch(fail);
+      clearTimeout(fieldTimers.url);
+      sendField("url", els.url.value);
+      edits.then(function () { return api("/api/detect", {}); }).then(function (r) { render(r.state); }).catch(fail);
     });
     els["btn-run"].addEventListener("click", function () {
       showNote("");
-      api("/api/run", {}).then(function (r) { render(r.state); }).catch(fail);
+      clearTimeout(fieldTimers.url);
+      var url = els.url.value;
+      edits.then(function () {
+        return api("/api/field", {name:"url", value:url});
+      }).then(function () { return api("/api/run", {}); }).then(function (r) { render(r.state); }).catch(fail);
     });
     els["btn-stop"].addEventListener("click", function () {
       api("/api/stop", {}).then(function (r) { render(r.state); }).catch(fail);
     });
     els["btn-save-default"].addEventListener("click", function () {
-      api("/api/config/save-default", {}).then(function (r) { render(r.state); }).catch(fail);
+      edits.then(function () { return api("/api/config/save-default", {}); }).then(function (r) { render(r.state); }).catch(fail);
     });
     els["btn-export"].addEventListener("click", function () {
-      api("/api/config/export", { name: "weight_config" })
+      edits.then(function () {
+        return fetch("/api/config/export", {method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({name:"weight_config"})});
+      })
         .then(function (resp) {
           if (!resp.ok) { return resp.text().then(function (t) { throw new Error(t); }); }
           return resp.blob();

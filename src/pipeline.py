@@ -188,8 +188,13 @@ def _answer_current_page(
     # "现在在答第几份"。计划必须覆盖整批而不是每页各建一份 —— 第二页再建会把第一页
     # 已经兑现过的行改掉，症状是配额被兑了两次。
     plan.begin_submission(submission_index)
-    for _plan_line in plan.ensure_plan(questions):
-        print("  " + _plan_line)
+    if plan.configured() and not plan.ready():
+        from .detection import inspect_loaded_questions
+        structure = inspect_loaded_questions(driver)
+        for note in plan.ensure_plan(structure):
+            print("  " + note)
+        if not plan.ready():
+            raise SubmissionAborted("信度计划未就绪，停止当前批次")
 
     # v3.0 权重锚定：带了 anchor 却认不到题的条目**不会**退回答题号（见 anchoring 契约 1），
     # 但必须说出来 —— 静默走等权，和用户没配一样，只是没人知道预设其实没生效。
@@ -206,6 +211,10 @@ def _answer_current_page(
         print("  " + _drift_line)
 
     qnums = {int(q["q"]) for q in questions if isinstance(q.get("q"), int)}
+
+    if reverse_fill.replaying():
+        for question in questions:
+            reverse_fill.answer_for_question(question, submission_index)
 
     # Step 5.5 断点续填：扫描已填好的题号集合
     try:
@@ -546,8 +555,20 @@ def _do_one_submission_core(
     _abort_if_stopped(stop_check, "点击提交前收到停止请求")
     # v3.3 --manual-submit：只把"点这一下"交给人，提交后的三态判定、诊断与快进
     # 全部共用同一条路径 —— 人提交的那一份必须和自动提交的那一份可比。
-    submit_result = (wait_for_manual_submit(driver, lock, stop_check=stop_check)
-                     if manual_submit else find_and_click_submit(driver))
+    if reverse_fill.replaying() and (skipped_total or not_written_all or _gap):
+        raise reverse_fill.ReplayBlocked("存在跳过、缺失或写入未确认的答案，停止回放")
+    reverse_fill.check_complete()
+    if plan.ready():
+        from .detection import inspect_static_questions
+        issue = plan.check_loaded_structure(inspect_static_questions(driver))
+        if issue:
+            raise SubmissionAborted(issue)
+    if manual_submit:
+        submit_result = wait_for_manual_submit(
+            driver, lock, stop_check=stop_check, history_db=history_db, run_id=run_id,
+            submission_index=submission_index, no_record_text=no_record_text)
+    else:
+        submit_result = find_and_click_submit(driver)
     if submit_result == SUBMIT_FAILED:
         _report_submit_diagnostics(driver)
         driver.switch_to.default_content()
@@ -661,6 +682,8 @@ def run_one_submission(
         # Ctrl+C/SystemExit 直接上抛（不做任何清理尝试以免吞）
         distribution.discard_buffer()
         quota.discard_buffer()
+        if reverse_fill.replaying() and isinstance(e, WebDriverException):
+            raise reverse_fill.ReplayBlocked("浏览器异常，回放行待核对，未重新提交") from e
         raise_non_recoverable(e)
         print("  " + format_exc_log(
             e, action="单次提交核心流程", recovery="尝试回到默认上下文并重抛给外层重试",
@@ -688,7 +711,7 @@ def run_one_submission(
     if outcome == "success":
         distribution.commit_buffer()
         quota.commit_buffer()
-        reverse_fill.mark_consumed(submission_index)
+        # Source progress is committed with the submission result by the batch owner.
     else:
         distribution.discard_buffer()
         quota.discard_buffer()

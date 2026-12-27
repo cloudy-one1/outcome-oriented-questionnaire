@@ -207,6 +207,7 @@ class RunState:
     unknown_count: int = 0                   # 提交结果未知分项(已计入 fail_count)
     is_interrupted: bool = False              # 是否被用户中断(Ctrl+C / GUI 停止)
     total_elapsed_start: float = 0.0          # 批次起始 perf_counter 时间戳
+    mode: str = "attempts"
     attempts_cap: int = 0                     # 最大尝试次数(target_success / GUI 总计划)
     current_attempt: int = 0                  # 当前已尝试次数(基础计数;CLI 用)
 
@@ -345,3 +346,14 @@ class RunState:
         if base and suffix:
             return f"{base} · {suffix}"
         return base or (suffix if suffix else None)
+
+
+def attempt_budget(total: int, target_success: bool, maximum: int | None = None,
+                   done: int = 0, failed: int = 0) -> int:
+    """fail_count includes unknown. Never assign an extra attempt on resume."""
+    if done >= total:
+        return 0
+    limit = total
+    if target_success:
+        limit = 2 * total if maximum is None else maximum
+    return max(0, limit - done - failed)

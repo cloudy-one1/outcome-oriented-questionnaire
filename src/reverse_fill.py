@@ -3,7 +3,7 @@
 要解决的问题：加权随机只能保证"这批大致的分布"，保证不了"第 7 份的第 3 题答什么"。
 有些场景要的就是后者 —— 补录线下问卷、复现某份被平台判异常的答卷、按真实样本做
 小批量投放。本模块把收集表读进来，认列到题号，作答时**外部数据强制覆盖**生成器；
-认不到、解析不出的那些格子再逐题交回现有的加权随机。
+严格回放遇到缺列、不可解析的单元格或不支持的题型会停止。
 
 对标来源：SurveyController 的 ``software/core/reverse_fill/``（GPL-3.0，
 **只借思路不取码**）。借过来的三件事：
@@ -18,7 +18,7 @@
 
 三种列状态（``ColumnBinding.status``）：
   - ``reverse``  —— 可靠对上题号、题型本版本支持、且能把格子解析成该题的合法答案；
-  - ``fallback`` —— 对得上题号但这一格解析不出合法值 → 该份该题交回现有加权随机；
+  - ``fallback`` —— 对得上题号但这一格解析不出合法值 → 严格回放停止；
   - ``blocked``  —— 整列认不到题号 / 该题本版本不支持 → 明确报出来，不参与回放。
 
 **本版本的边界：多选题与排序题不回放**（对标源 V1 同样不支持）。判定与理由都收在
@@ -49,6 +49,8 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import datetime as _dt
 import importlib
 import os
@@ -520,7 +522,7 @@ def unsupported_reason(question: dict[str, Any]) -> str | None:
 
 
 def encode_cell(cell_text: str, question: dict[str, Any]) -> dict[str, Any] | None:
-    """把一格外部数据编码成该题的答案字典；解析不出返回 None（→ 该题交回随机）。
+    """把一格外部数据编码成该题的答案字典；解析不出返回 None（严格回放停止）。
 
     返回形状与 ``answering_v2.generate_answer`` 逐键一致，可直接替换其返回值。
     嗅探顺序（对标源的三种编码，按"信文本还是信数字"的代价排）：
@@ -739,7 +741,7 @@ def _encode_matrix(cell: str, question: dict[str, Any], out_type: str) -> dict[s
         picked[rows[ri]] = cols[ci]
     if len(picked) != len(rows):
         # 只答了半张矩阵 = 剩下那些行整题空着，平台按"未答完整"拦下整题。
-        # 与其交一份必挂的，不如这一份这一题退回随机生成（它保证每行都有值）。
+        # 矩阵行不完整，整格不能还原。
         return None
     return {"type": out_type, "rows": picked}
 
@@ -777,8 +779,7 @@ class ReplayQueue:
     症状是同一批里出现两份一模一样的真实答卷内容（平台按内容查重时全挂），
     而且第 N+1 行被跳过、后面的行整体错位一位。所以 ``peek`` 一旦分过行就记住。
 
-    行用尽后 ``peek`` 返回 None —— 调用方回退正常生成，而不是抛异常：
-    表只有 12 份却要投 20 份是正常用法，不是错误。
+    取行不消费，只有明确成功后才推进。耗尽时由严格回放入口拒绝继续。
     """
 
     def __init__(self, table: Sequence[dict[str, str]], *, skip: int = 0) -> None:
@@ -812,20 +813,18 @@ class ReplayQueue:
         if self._next >= len(self._rows):
             return None
         pos = self._next
-        self._next += 1
         self._assigned[key] = pos
         return dict(self._rows[pos])
 
     def mark_consumed(self, index: int) -> None:
-        """**只在提交成功后调用**：这份答卷真的落库了，行才算用掉。
-
-        没 ``peek`` 过就直接标记时补一次分配，把那行发出去 —— 否则下一份会拿到
-        同一行，等于把"成功提交才推进"漏成了一个静默的重号。
-        """
         key = int(index)
-        if key not in self._assigned:
-            self.peek(key)
+        if key in self._consumed:
+            return
+        if self.peek(key) is None or self._assigned[key] != self._next:
+            return
+        self._next += 1
         self._consumed.add(key)
+
 
 
 # ============================================================================
@@ -836,11 +835,7 @@ def override_answer(
     row: dict[str, str] | None,
     plan: ColumnPlan,
 ) -> dict[str, Any] | None:
-    """用回放表的这一格**强制覆盖**这道题的答案；None = 交回现有加权随机。
-
-    返回 None 的四种情况都是"降级"而不是"错误"：没有行（表用尽）、这道题没有对应列、
-    列是 blocked/fallback、以及该格解析不出合法值（逐格的 ``fallback``）。
-    """
+    """只尝试转换一格。None 表示无法还原，严格回放必须停止。"""
     if row is None:
         return None
     qnum = _as_int(question.get("q"))
@@ -865,15 +860,7 @@ def preflight(
     *,
     with_columns: bool = True,
 ) -> list[str]:
-    """跑之前的告警清单（人读中文句子）。**这里不抛异常** —— 拦截与降级
-    的区别很重要：列对不上题只是"这一题照旧随机"，不是"这次运行不能跑"。
-
-    ``with_columns=False`` 给启动阶段（探测还没发生）用：列计划三态告警全部
-    跳过，只留表级的空表/行数提示。v4.2（CODE_REVIEW_v4.0 P2）：此前
-    ``begin_replay`` 拿空题目列表跑列计划，每道题列都吃一条 blocked 假警 ——
-    用户要么被吓退，要么学会忽略回放告警，真 blocked 跟着没人看。列的真实
-    状态由 ``_plan_for`` 在首次逐题作答时带 dedup 地讲。
-    """
+    """返回表级和可选的列级提示。实际逐格校验由 answer_for_question 强制执行。"""
     rows: list[dict[str, str]] = [dict(r) for r in table]
     headers = headers_of(rows)
     plan = (resolve_question_columns(headers, list(detected_questions), sample_rows=rows)
@@ -881,14 +868,14 @@ def preflight(
     out: list[str] = []
 
     if not rows:
-        out.append("[回放] 答卷表是空的 → 本次运行与不启用回放完全一致（逐题走加权随机）")
+        out.append("[回放] 答卷表是空的 → 停止回放，请检查文件")
 
     if plan is not None:
         for b in plan.blocked:
             out.append(f"[回放] 列「{b.header}」{b.reason} → 这一列不回放")
         for b in plan.fallback:
             out.append(
-                f"[回放] 列「{b.header}」（Q{b.qnum}）{b.reason} → 这些份的该题走加权随机"
+                f"[回放] 列「{b.header}」（Q{b.qnum}）{b.reason} → 遇到无效单元格时停止回放"
             )
 
         claimed = {b.qnum for b in plan.bindings if b.qnum is not None}
@@ -900,7 +887,7 @@ def preflight(
             out.append(
                 "[回放] 探测到的 "
                 + "、".join(f"Q{n}" for n in sorted(missing))
-                + " 在表里没有对应列 → 这些题照旧随机生成"
+                + " 在表里没有对应列 → 遇到这些题时停止回放"
             )
 
         questions = list(detected_questions)
@@ -914,7 +901,7 @@ def preflight(
     if target is not None and target > len(rows):
         out.append(
             f"[回放] 答卷表只有 {len(rows)} 行，本次要提交 {target} 份 → "
-            f"第 {len(rows) + 1} 份起队列耗尽，回退正常生成"
+            f"第 {len(rows) + 1} 份起队列耗尽，严格回放会停止"
         )
     return out
 
@@ -928,23 +915,23 @@ class _Session:
     table: list[dict[str, str]]
     queue: ReplayQueue
     headers: list[str]
+    digest: str
+    mapping: dict[str, str] = field(default_factory=dict)
+    seen: set[str] = field(default_factory=set)
+    locked: set[str] = field(default_factory=set)
     _plans: dict[int, ColumnPlan] = field(default_factory=dict)
-    _noted: set[int] = field(default_factory=set)
 
 
 _session: _Session | None = None
 
 
 def begin_replay(path: str, target_submissions: int | None = None) -> list[str]:
-    """装载答卷表并开启回放，返回启动时该说给用户的告警（不抛）。
-
-    ``target_submissions`` 只用来多算一条"表比份数短"的提示 —— 这句话必须
-    在**开始之前**说，等队列耗尽才发现，用户看到的就是一串"莫名变回随机"。
-    """
+    """读取文件并建立会话。读表失败抛错，行数不足返回提示，耗尽时停止。"""
     global _session
     table = load_table(path)
     _session = _Session(
-        path=path, table=table, queue=ReplayQueue(table), headers=headers_of(table)
+        path=path, table=table, queue=ReplayQueue(table), headers=headers_of(table),
+        digest=_digest(["strict-v1", headers_of(table), table])
     )
     # with_columns=False：此刻探测还没发生，列计划必然全是假警（v4.2，
     # 见 preflight docstring）；列的真实状态由 _plan_for 逐题作答时讲。
@@ -980,46 +967,102 @@ def _plan_for(session: _Session, question: dict[str, Any]) -> ColumnPlan:
     return plan
 
 
-def _note(session: _Session, qnum: int, text: str) -> None:
-    """同一道题只说一次：逐份提交都印一行会淹掉日志。"""
-    if qnum in session._noted:
+class ReplayBlocked(ValueError):
+    """Source row or progress cannot be verified."""
+
+
+def _digest(data: Any) -> str:
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def prepare_batch(db: Any, run_id: int | None, done: int, failed: int) -> None:
+    session = _session
+    if not session:
         return
-    session._noted.add(qnum)
-    print(f"  [回放] {text}")
+    if run_id is None:
+        return
+    if db is None:
+        raise ReplayBlocked("缺少历史库，无法核对行进度")
+    progress = db.replay_progress(run_id)
+    if not progress or progress["file_digest"] != session.digest:
+        raise ReplayBlocked("文件内容变化或旧批次没有行进度，拒绝自动恢复")
+    if progress["pending"] is not None or progress["consumed"] != done:
+        raise ReplayBlocked("存在待核对的源行或成功计数不一致")
+    statuses = db.submission_statuses(run_id)
+    if (set(statuses) != set(range(1, done + failed + 1))
+            or list(statuses.values()).count("success") != done or "unknown" in statuses.values()):
+        raise ReplayBlocked("回放历史不完整，请核对后再继续")
+    session.mapping = json.loads(progress["mapping"])
+    session.locked = set(session.mapping) if done else set()
+    session.queue = ReplayQueue(session.table, skip=done)
+
+
+def file_digest() -> str:
+    if _session is None:
+        raise ReplayBlocked("未加载回放文件")
+    return _session.digest
+
+
+def begin_attempt() -> None:
+    if _session is not None:
+        _session.seen.clear()
+        if _session.queue.exhausted:
+            raise ReplayBlocked(f"答卷表已用尽，缺少数据第 {source_row()} 行")
+
+
+def check_complete() -> None:
+    if _session is not None:
+        missing = set(_session.mapping) - _session.seen
+        if missing or not _session.seen:
+            raise ReplayBlocked(f"数据第 {source_row()} 行未核对全部题目 {sorted(missing)}")
+
+
+def source_row() -> int:
+    return len(_session.table) - _session.queue.remaining + 1 if _session else 0
+
+
+def mapping_snapshot() -> str:
+    return json.dumps(_session.mapping if _session else {}, sort_keys=True)
 
 
 def answer_for_question(
     question: dict[str, Any], submission_index: int | None
 ) -> dict[str, Any] | None:
-    """这一题这一份要不要用答卷表里的值覆盖；``None`` = 照旧随机生成。
-
-    降级而不是报错的三种情形都属正常：没开回放、表用尽、这道题没有可用列。
-    """
+    """Strict replay. Never synthesize a replacement for a missing source cell."""
     session = _session
     if session is None:
         return None
     qnum = _as_int(question.get("q"))
     if qnum is None or submission_index is None:
-        return None
+        raise ReplayBlocked("缺失题号或尝试编号")
     row = session.queue.peek(int(submission_index))
+    where = f"数据第 {source_row()} 行 Q{qnum}"
     if row is None:
-        _note(session, qnum,
-              f"答卷表已用尽（{len(session.table)} 行）→ Q{qnum} 起回退随机生成")
-        return None
+        raise ReplayBlocked(where + " 答卷表已用尽")
     reason = unsupported_reason(question)
-    if reason is not None:
-        _note(session, qnum, f"Q{qnum} {reason} → 本版本不回放这一题")
-        return None
+    if reason:
+        raise ReplayBlocked(where + " " + reason)
+    if len(question.get("blanks") or []) > 1:
+        raise ReplayBlocked(where + " 多空题不能保证逐格还原")
     binding = _plan_for(session, question).binding_for(qnum)
     if binding is None or not binding.replayable:
-        status = "没有对应列" if binding is None else f"这一列判为 {binding.status}"
-        _note(session, qnum, f"Q{qnum}（{str(question.get('title') or '')[:20]}）"
-                             f"{status} → 照旧随机生成")
-        return None
+        raise ReplayBlocked(where + " 缺少可回放的对应列")
+    signature = _digest([binding.key, question.get("type"), question.get("title"),
+                         question.get("choices"), question.get("choice_labels"),
+                         question.get("rows"), question.get("cols"), question.get("scale"),
+                         question.get("scale_min")])
+    if session.mapping.setdefault(str(qnum), signature) != signature:
+        raise ReplayBlocked(where + " 题目或列映射已变化")
+    if session.locked and str(qnum) not in session.locked:
+        raise ReplayBlocked(where + " 出现新的题目，需核对映射")
+    session.seen.add(str(qnum))
     answer = encode_cell(str(row.get(binding.key) or ""), question)
     if answer is None:
-        _note(session, qnum, f"Q{qnum} 第 {submission_index} 行的值解析不出合法答案"
-                             " → 该题照旧随机生成")
+        raise ReplayBlocked(where + " 无法解析，已停止回放")
+    if (set(answer.get("selected") or []) & set(question.get("blank_options") or [])
+            and not answer.get("option_blank_text")):
+        raise ReplayBlocked(where + " 缺少选项附带填空内容")
     return answer
 
 
@@ -1029,6 +1072,7 @@ def mark_consumed(submission_index: int | None) -> int:
     if session is None or submission_index is None:
         return -1
     session.queue.mark_consumed(int(submission_index))
+    session.locked = set(session.mapping)
     return session.queue.remaining
 
 
@@ -1041,4 +1085,3 @@ def reset_for_survey() -> None:
     if _session is None:
         return
     _session._plans.clear()
-    _session._noted.clear()

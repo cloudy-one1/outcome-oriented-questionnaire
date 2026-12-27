@@ -1,6 +1,6 @@
-# Web GUI（`webui/`）—— 设计稿，不含实现
+# Web GUI（`webui/`）初始设计
 
-> 状态：**设计已逐节确认（2026-09-24 至 09-25），未开始实现**。
+> 本文保留初版设计。现行实现以[功能修复记录](PLAN_functional_fixes.md)和[配置说明](../config.md)为准。配置使用 3.0，导入后先核对再启动。续传、新建、取消分别处理。历史页支持按批次和结果筛选，逐题答案与逐次终态分开计数。历史页支持查看人工提交时页面读数与核对待确认的回放行。核对结果通过单个数据库事务写入，不启动任务。
 > 第八个对标源 [`DavidHDev/react-bits`](https://github.com/DavidHDev/react-bits)
 > （208 个动画组件：Backgrounds 57 / Components 45 / Animations 39 / Micro 34 / TextAnimations 33，
 > 48k stars，**License 是 MIT + Commons Clause，不是纯 MIT**）。

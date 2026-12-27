@@ -173,6 +173,7 @@ def console():
                 # 替身不写，「点一批看明细」就没有数据可点 —— 而这是明细面板
                 # 唯一的入口。两道题分别覆盖两个渲染分支：选了什么的、以及
                 # --no-record-text 下该留 NULL 的填空题。
+                db.record_submission_result(run_id, index, "success")
                 db.record_answer(run_id=run_id, submission_index=index,
                                  question_number=1, question_type="single",
                                  options_selected=[2], text_answer=None,
@@ -375,6 +376,24 @@ def test_detecting_fills_the_weight_table_and_the_card_counter_together(
         By.CSS_SELECTOR, "#table-body .table-row:nth-child(10)"))
 
 
+def test_preview_latest_edit_without_starting(page, console):
+    import json
+
+    page.find_element(By.ID, "btn-detect").click()
+    wait = WebDriverWait(page, 15)
+    field = wait.until(lambda d: d.find_element(By.CSS_SELECTOR, "#table-body input[data-q='1']"))
+    original = field.get_attribute("value")
+    count = len(console.rounds)
+    field.clear()
+    field.send_keys("0.1,0.2,0.3,0.4")
+    page.find_element(By.ID, "preview-preset").click()
+    wait.until(lambda d: d.find_element(By.ID, "preset-preview").is_displayed())
+    data = json.loads(_text(page, "preset-json"))
+    assert data["1"]["weights"] == [0.1, 0.2, 0.3, 0.4]
+    assert len(console.rounds) == count
+    console.session.set_weight_texts({1: original})
+
+
 def test_an_unrelated_state_event_leaves_the_table_alone(page) -> None:
     """与表无关的一次状态刷新，不该把整张权重表换成新的 DOM 节点。
 
@@ -520,12 +539,17 @@ def test_a_finished_batch_is_listed_and_its_detail_opens(page) -> None:
     WebDriverWait(page, 30).until(
         lambda d: len(d.find_elements(
             By.CSS_SELECTOR, "#answers-body .ans-row")) > 0)
+    assert "成功 3" in _text(page, "attempt-summary")
+    assert page.find_element(By.ID, "export-selected").is_enabled()
     assert "None" not in _text(page, "answers-body"), "NULL 不许印成字面 None"
 
 
 def test_a_purge_preview_reports_and_deletes_nothing(page) -> None:
     """刚跑完的数据不满 7 天：必须只说"无需清理"，不许出现确认框、更不许真删。"""
+    _run_a_batch(page)
     _open_history(page)
+    WebDriverWait(page, 20).until(
+        lambda d: d.find_elements(By.CSS_SELECTOR, "#runs-body .run-row"))
     page.find_element(By.ID, "btn-purge").click()
     WebDriverWait(page, 20).until(
         lambda d: "无需清理" in _text(d, "purge-note"))
@@ -585,3 +609,27 @@ def test_pressing_stop_brakes_the_batch_at_a_round_boundary(page, console) -> No
         By.CSS_SELECTOR, "#runs-body .run-row")
         if "interrupted" in _of(page, r)]) == 1, \
         "按停止收尾的批次标成了 finished 就永远续传不了"
+
+
+def test_review_pending_row_without_starting_batch(page, console):
+    db = console.service.get_db()
+    rid = db.start_run("local-review", 2, "edge", False)
+    db.start_replay(rid, "local-test")
+    db.reserve_row(rid, 1, 1)
+    db.finish_replay(rid, 1, "unknown", "{}")
+    db.finish_run(rid, 0, 1, 0.1, "interrupted")
+    before = len(console.rounds)
+    _open_history(page)
+    wait = WebDriverWait(page, 10)
+    line = wait.until(lambda d: d.find_element(By.CSS_SELECTOR, f'.run-row[data-id="{rid}"]'))
+    line.click()
+    wait.until(lambda d: d.find_element(By.ID, "replay-review").is_displayed())
+    page.find_element(By.ID, "review-success").click()
+    page.switch_to.alert.dismiss()
+    assert db.replay_progress(rid)["pending"] == 1
+    page.find_element(By.ID, "review-success").click()
+    page.switch_to.alert.accept()
+    wait.until(lambda d: "未知 → 成功" in _text(d, "review-log"))
+    assert not page.find_element(By.ID, "replay-review").is_displayed()
+    assert db.replay_progress(rid)["consumed"] == 1
+    assert len(console.rounds) == before

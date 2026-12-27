@@ -245,7 +245,10 @@ class Api:
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
-            self.service.import_config(path)
+            if payload.get("clear") is True:
+                self.service.import_config(path, allow_clear=True)
+            else:
+                self.service.import_config(path)
         finally:
             try:
                 os.remove(path)
@@ -261,10 +264,10 @@ class Api:
         cfg = self.service.current_config_for_export()
         if cfg is None:
             raise ValidationError("当前没有可导出的权重配置（请先探测题目）")
-        doc = json.dumps({"questions": cfg,
-                          "meta": {"name": name,
-                                   "survey_url": self.session.url[:200]}},
-                         ensure_ascii=False, indent=2)
+        from src.config_io import config_document
+        doc = json.dumps(config_document(cfg, {
+            "name": name, "survey_url": self.session.url[:200],
+        }), ensure_ascii=False, indent=2)
         quoted = f"{name}{_JSON_SUFFIX}"
         return Response(
             status=HTTPStatus.OK,
@@ -297,17 +300,40 @@ class Api:
         except ValueError:
             run_id = 0
         return Response.json({"ok": True, "run_id": run_id,
-                              "answers": self.service.history_answers(run_id)})
+                              "summary": (self.service.history_summary(run_id)
+                                          if hasattr(self.service, "history_summary") else {}),
+                              "answers": (self.service.history_answers(run_id, success_only=True)
+                                          if query.get("success_only") == "1"
+                                          else self.service.history_answers(run_id))})
 
     def get_history_export(self, _body: bytes, query: dict) -> Response:
         """下载而不是"服务器上的某个路径"：与配置导出同一条安全边界（设计稿 §6）。"""
-        name, data = self.service.history_export(query.get("kind", ""))
+        filters: dict[str, Any] = {}
+        if "run_id" in query:
+            try:
+                filters["run_id"] = int(query["run_id"])
+            except ValueError as e:
+                raise ValidationError("批次号无效") from e
+        if query.get("success_only") == "1":
+            filters["success_only"] = True
+        name, data = self.service.history_export(query.get("kind", ""), **filters)
         return Response(
             status=HTTPStatus.OK,
             body=data,
             content_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": content_disposition(name)},
         )
+
+    def post_replay_review(self, body: bytes, _query: dict) -> Response:
+        payload = self._json_body(body)
+        keys = ("run_id", "attempt", "source_row")
+        if any(type(payload.get(k)) is not int or not 0 < payload[k] < 2**63 for k in keys):
+            raise ValidationError("批次、尝试和数据行需为正整数")
+        if payload.get("confirmed") is not True or payload.get("decision") not in ("success", "failed"):
+            raise ValidationError("请明确核对接收记录后确认")
+        self.service.review_replay(payload["run_id"], payload["attempt"],
+                                   payload["source_row"], payload["decision"])
+        return Response.json({"ok": True})
 
     def post_history_purge(self, body: bytes, _query: dict) -> Response:
         """两步删除：不带 token 只拿到"会删几条 + 一次性凭据"，带回来才真删。
@@ -333,7 +359,7 @@ class Api:
         cid = payload.get("id")
         if not cid:
             raise ValidationError("缺少确认 id")
-        if not self.session.confirms.answer(cid, bool(payload.get("accept"))):
+        if not self.session.confirms.answer(cid, payload.get("accept", False)):
             raise ValidationError("这个确认已经过期或答过了")
         return Response.json({"ok": True, "state": self.session.snapshot()})
 
@@ -358,6 +384,8 @@ class Api:
                        for k, v in texts.items()}
         except (TypeError, ValueError):
             raise ValidationError("题号必须是整数") from None
+        for i in cleaned:
+            self.session.sources[i] = "手动编辑"
         self.session.set_weight_texts(cleaned)
         return Response.json({"ok": True, "state": self.session.snapshot()})
 
@@ -404,6 +432,7 @@ class Api:
         ("GET", "/api/history/runs"): get_history_runs,
         ("GET", "/api/history/answers"): get_history_answers,
         ("GET", "/api/history/export"): get_history_export,
+        ("POST", "/api/history/review"): post_replay_review,
         ("POST", "/api/history/purge"): post_history_purge,
         ("POST", "/api/history/refresh"): post_history_refresh,
         ("POST", "/api/confirm"): post_confirm,

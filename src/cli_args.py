@@ -293,8 +293,8 @@ def parse_args(argv: list[str] | None = None) -> Namespace:
         metavar="PATH",
         default=None,
         help="[v3.2] 用一份真实答卷表（CSV，或装了 openpyxl 时的 .xlsx）逐份回放："
-             " 表里有的题按表答，认不到列 / 解析不出的格子照旧随机。"
-             " 第 N 份用第 N 行，只有提交成功才推进队列。",
+             " 缺列或单元格无法还原时停止，明确成功才推进。"
+             " 结果未知时暂停核对，跨进程恢复需指定历史库。",
     )
     parser.add_argument(
         "--target-success",

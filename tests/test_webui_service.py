@@ -760,10 +760,10 @@ def test_save_default_creates_the_directory_and_uses_the_fixed_path(tmp_path, se
     assert any(t == "OK" and "另存默认" in x for t, x in logs_of(sess))
 
 
-def test_import_missing_file_fails_without_raising(session):
+def test_import_missing_file_reports_failure(session):
     sess, _ = session
-    make_service(sess, load=lambda p: (None, None)).import_config("nope.json")
-    assert any(t == "FAIL" and "配置文件不存在" in x for t, x in logs_of(sess))
+    with pytest.raises(ValidationError, match="配置文件不存在"):
+        make_service(sess, load=lambda p: (None, None)).import_config("nope.json")
 
 
 def test_import_replaces_the_global_config_rather_than_merging(session, tmp_path):
@@ -836,8 +836,8 @@ def test_import_reports_a_structurally_broken_file(session, tmp_path):
     def load(_p):
         raise ValueError("顶层不是 object")
 
-    make_service(sess, load=load).import_config(str(cfg_file))
-    assert any(t == "FAIL" and "顶层不是 object" in x for t, x in logs_of(sess))
+    with pytest.raises(ValidationError, match="顶层不是 object"):
+        make_service(sess, load=load).import_config(str(cfg_file))
 
 
 def test_auto_load_is_a_noop_without_a_default_file(session):
@@ -923,8 +923,8 @@ def test_save_default_reports_a_write_failure(session):
 def test_import_without_config_io_says_so(session):
     sess, _ = session
     sess.availability.config_io = False
-    make_service(sess, load=lambda p: ({}, {})).import_config("w.json")
-    assert ("FAIL", "未加载 src/config_io，无法导入配置") in logs_of(sess)
+    with pytest.raises(ValidationError, match="未加载 src/config_io"):
+        make_service(sess, load=lambda p: ({}, {})).import_config("w.json")
 
 
 def test_auto_load_degrades_when_applying_the_config_blows_up(session, monkeypatch):
@@ -1418,18 +1418,23 @@ def test_restoring_weights_at_resume_replaces_instead_of_merging(tmp_path):
     assert sess.weight_texts.get(2) == "1.0000,3.0000"
 
 
-def test_resume_declined_restarts_from_one_but_keeps_the_weights(tmp_path):
+@pytest.mark.parametrize("decision", [False, "new", True])
+def test_resume_preserves_draft_until_decision(tmp_path, decision):
     restored = {1: {"type": "single", "weights": [0.2, 0.8]}}
     sess, svc, calls, _db = make_runner(
-        tmp_path, prev=resumable(restored=restored), confirm=False)
+        tmp_path, prev=resumable(restored=restored), confirm=decision)
     sess.set_field("url", "https://x.test/s")
     sess.set_questions([{"q": 1, "type": "single", "choices": ["a", "b"]}])
+    sess.set_weight_texts({1: "1,0"})
     svc.start_run()
     assert svc.wait_for_run(5)
-    state = calls["state"]
-    assert state.resume_start_idx == 1 and state.run_id is None
-    assert sess.weight_texts[1] == "0.2000,0.8000"
-    assert any("权重恢复仍生效" in x for _, x in logs_of(sess))
+    if decision is False:
+        assert not calls and sess.weight_texts[1] == "1,0"
+    elif decision == "new":
+        assert calls["state"].run_id is None
+        assert calls["weight_config"][1]["weights"] == [1, 0]
+    else:
+        assert calls["state"].run_id == 7 and calls["weight_config"] == restored
 
 
 def test_resume_rebuilds_the_table_when_nothing_was_detected(tmp_path):
@@ -1466,12 +1471,11 @@ def test_resume_keeps_a_detected_table_and_only_syncs_the_rows_it_has(tmp_path):
     assert 9 not in sess.weight_texts, "表上没有第 9 题就不该凭空造出一个孤儿键"
 
 
-def test_resume_check_failures_never_block_the_run(tmp_path):
-    sess, svc, _calls, _db = make_runner(tmp_path,
-                                         find_error=RuntimeError("db is locked"))
+def test_resume_lookup_failure_cancels_start(tmp_path):
+    sess, svc, calls, _db = make_runner(tmp_path, find_error=RuntimeError("db is locked"))
     sess.set_field("url", "https://x.test/s")
     svc.start_run()
-    assert svc.wait_for_run(5)
+    assert not calls and not sess.running
     assert any(t == "WARN" and "检查可恢复批次失败" in x for t, x in logs_of(sess))
 
 
@@ -1516,6 +1520,10 @@ def test_a_history_db_that_cannot_open_degrades_to_a_warning(tmp_path):
     svc._history_db_cls = boom
     assert svc.get_db() is None
     assert any(t == "WARN" and "数据库打开失败" in x for t, x in logs_of(sess))
+    sess.set_field("url", "https://example.invalid/form")
+    with pytest.raises(ValidationError, match="不能核对"):
+        svc.start_run()
+    assert not _calls and not sess.running
 
 
 def test_closing_an_already_closed_db_is_quiet(tmp_path):
@@ -1548,8 +1556,8 @@ def test_build_weight_config_pushes_parse_warnings_into_the_log(tmp_path):
     sess, svc, _calls, _db = make_runner(tmp_path)
     sess.set_questions([{"q": 1, "type": "single", "choices": ["a", "b"]}])
     sess.set_weight_texts({1: "1,2,3"})
-    assert svc.build_weight_config() == {}
-    assert any(t == "WARN" and "与选项数 2 不符" in x for t, x in logs_of(sess))
+    with pytest.raises(ValidationError, match="与选项数 2 不符"):
+        svc.build_weight_config()
 
 
 def test_a_whole_survey_reaches_the_parser_with_every_row_it_should(tmp_path):
@@ -1610,7 +1618,7 @@ def test_a_history_db_that_cannot_be_closed_still_says_so(tmp_path):
 
 
 def test_a_corrupt_weight_snapshot_does_not_swallow_the_resume_question(tmp_path):
-    """反序列化坏了只是"没恢复权重"，不该连"要不要续传"都不问了。"""
+    """损坏快照必须保留取消入口。"""
 
     class BrokenHistory(FakeHistory):
         @classmethod
@@ -1629,7 +1637,7 @@ def test_a_corrupt_weight_snapshot_does_not_swallow_the_resume_question(tmp_path
     svc.start_run()
     assert svc.wait_for_run(5)
     assert asked == ["断点续传"]
-    assert any("已忽略上次中断批次" in x for _, x in logs_of(sess))
+    assert any("已取消启动" in x for _, x in logs_of(sess))
 
 
 # ================================================================== 历史记录

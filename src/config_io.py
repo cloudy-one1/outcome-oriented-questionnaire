@@ -63,21 +63,8 @@ _VALID_TYPES = set(QUESTION_TYPE_ALIASES.keys())
 # ============================================================================
 #  Public API
 # ============================================================================
-def save_weight_config(
-    path: str,
-    cfg: dict[int, dict],
-    meta: dict | None = None,
-    pretty: bool = True,
-) -> str:
-    """保存权重配置 + 元信息到 JSON。
-
-    :return: 实际写入的 JSON 文件绝对路径。
-    """
-    # 1. 确保父目录存在
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent and not os.path.exists(parent):
-        os.makedirs(parent, exist_ok=True)
-
+def config_document(cfg: dict[int, dict], meta: dict | None = None) -> dict:
+    """Web 下载和本地文件使用同一份格式。"""
     # 2. 把 int 键的 cfg 转成 str 键（JSON 只支持字符串键）
     serializable_cfg: dict[str, Any] = {}
     for qnum, qcfg in cfg.items():
@@ -95,6 +82,26 @@ def save_weight_config(
         "meta": dict(meta or {}),
         "config": serializable_cfg,
     }
+
+    return payload
+
+
+def save_weight_config(
+    path: str,
+    cfg: dict[int, dict],
+    meta: dict | None = None,
+    pretty: bool = True,
+) -> str:
+    """保存权重配置 + 元信息到 JSON。
+
+    :return: 实际写入的 JSON 文件绝对路径。
+    """
+    # 1. 确保父目录存在
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+
+    payload = config_document(cfg, meta)
 
     # 4. 写入（UTF-8 不带 BOM，标准 JSON 工具都兼容）
     # v4.2：先写同目录临时文件再 os.replace 原子替换 —— 此前直接截断写，
@@ -134,8 +141,14 @@ def load_weight_config(path: str) -> tuple[dict[int, dict], dict]:
     if not isinstance(raw, dict):
         raise ValueError("JSON 顶层必须是 object（dict）。")
 
-    cfg_section = raw.get("config", {})
-    meta = raw.get("meta", {}) or {}
+    if "config" not in raw and "questions" not in raw:
+        raise ValueError("配置文件缺少 config 或旧版 questions 字段")
+    if "questions" in raw and "config" in raw and raw["config"] != raw["questions"]:
+        raise ValueError("config 与 questions 内容冲突，请核对文件")
+    if "config" not in raw:
+        print("[配置] 已兼容读取旧版 Web questions 格式")
+    cfg_section = raw.get("config", raw.get("questions"))
+    meta = raw.get("meta", {})
     if not isinstance(cfg_section, dict):
         raise ValueError("'config' 字段必须是 object（dict）。")
     if not isinstance(meta, dict):
@@ -152,6 +165,8 @@ def load_weight_config(path: str) -> tuple[dict[int, dict], dict]:
             ) from exc
         if qnum_int <= 0:
             raise ValueError(f"题号必须为正整数，收到: {qnum_int}")
+        if qnum_int in cfg:
+            raise ValueError(f"配置存在重复题号 Q{qnum_int}")
         if not isinstance(qcfg, dict):
             raise ValueError(f"Q{qnum_int} 配置必须是 dict，实际 {type(qcfg).__name__}")
 
@@ -167,6 +182,8 @@ def load_weight_config(path: str) -> tuple[dict[int, dict], dict]:
                         rk_int = int(rk)
                     except (TypeError, ValueError):
                         rk_int = rk
+                    if rk_int in fixed_rw:
+                        raise ValueError(f"Q{qnum_int} 矩阵行号 {rk_int} 重复")
                     fixed_rw[rk_int] = rv
                 fixed_cfg["row_weights"] = fixed_rw
 

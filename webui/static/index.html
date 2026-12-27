@@ -78,7 +78,10 @@
             </label>
             <label class="check">
               <input type="checkbox" id="quota">
-              <span>🎯 配额调度（单选/下拉**恰好**按配置比例兑现到成功份数上：100 份 → 10/30/50/10 各恰好；失败/未知不占配额，份数即目标成功数。收尾打印兑现报告）</span>
+              <span>配额调度（按明确成功计数，未确认结果另列）</span>
+            </label>
+            <label id="budget-label" hidden>总尝试上限
+              <input type="number" min="1" max="9999" id="max-attempts">
             </label>
             <label class="check">
               <input type="checkbox" id="fallback-locate">
@@ -104,9 +107,16 @@
         </header>
         <div class="card-body">
           <p class="hint">
-            每题一行，权重用英文逗号分隔，例如 <code>0.3,0.5,0.2</code>
-            （留空则使用等权重随机）
+            每题一行，权重用英文逗号分隔，留空使用题型默认规则。
+            <span id="preset-status"></span>
+            <button type="button" id="preview-preset" class="btn btn-ghost">核对配置</button>
+            <button type="button" id="clear-preset" class="btn btn-ghost">清除预设</button>
+
           </p>
+          <details id="preset-preview" hidden>
+            <summary>配置明细（仅预览）</summary>
+            <pre id="preset-json"></pre>
+          </details>
           <div class="table" id="table" role="table" aria-label="权重表">
             <div class="table-head" role="row">
               <span role="columnheader">题号</span>
@@ -157,10 +167,10 @@
           <div class="hist-toolbar">
             <button type="button" class="btn btn-ghost" id="btn-hist-refresh">⟳ 刷新</button>
             <button type="button" class="btn btn-ghost" id="btn-export-runs">⬇ 批次 CSV</button>
-            <button type="button" class="btn btn-ghost" id="btn-export-answers">⬇ 明细 CSV</button>
+            <button type="button" class="btn btn-ghost" id="btn-export-answers">⬇ 全库明细 CSV</button>
           </div>
           <p class="hint">
-            两个 CSV 用的是同一套表头与注入防护，可直接拿去 Pandas 里看。
+            * 表示填写时的记录，人工提交的最终值未核实。
             明细里的填空文本默认不入库 —— 勾掉「🔒 不记录填空文本」才会有内容。
           </p>
           <div class="purge-row">
@@ -204,9 +214,23 @@
           <span class="card-meta" id="ans-meta"></span>
         </header>
         <div class="card-body">
+          <div class="hint">
+            <label><input type="checkbox" id="success-only"> 仅明确成功</label>
+            <button type="button" class="btn btn-ghost" id="export-selected" disabled>导出所选批次</button>
+            <p id="attempt-summary"></p>
+            <section id="replay-review" hidden aria-live="polite">
+              <strong id="review-pending"></strong>
+              <p>请先查验接收方记录。无法确定时保留待核对。这里只更正历史，不启动任务。</p>
+              <button type="button" class="btn btn-ghost" id="review-success">确认已收到</button>
+              <button type="button" class="btn btn-ghost" id="review-failed">确认未收到</button>
+            </section>
+            <p id="review-log"></p>
+            <p id="manual-note" hidden>† 人工提交时页面读数　* 填写时记录，最终值未核实</p>
+            <details><summary>逐次结果（含无答题明细的尝试）</summary><p id="attempt-list"></p></details>
+          </div>
           <div class="table" role="table" aria-label="答题明细">
             <div class="table-head ans-head" role="row">
-              <span role="columnheader">份</span>
+              <span role="columnheader">尝试 / 状态</span>
               <span role="columnheader">题号</span>
               <span role="columnheader">题型</span>
               <span role="columnheader">选中项</span>
@@ -225,6 +249,7 @@
   <footer class="controlbar">
     <div class="controlbar-row">
       <button type="button" class="btn btn-run" id="btn-run">▶ 开始运行</button>
+      <span id="attempt-count" class="hint"></span>
       <button type="button" class="btn btn-stop" id="btn-stop" disabled>■ 停止</button>
       <div class="progress-block">
         <div class="progress-top">
@@ -249,6 +274,7 @@
     <pre id="confirm-message"></pre>
     <div class="confirm-actions">
       <button type="button" class="btn btn-run" id="confirm-yes">确定</button>
+      <button type="button" class="btn btn-ghost" id="confirm-new" hidden>按当前设置新建</button>
       <button type="button" class="btn btn-ghost" id="confirm-no">取消</button>
     </div>
     <p class="confirm-hint">按 Esc 等同取消。超过两分钟没答，问题会自动撤下并按取消处理。</p>

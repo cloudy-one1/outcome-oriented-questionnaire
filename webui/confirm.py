@@ -57,7 +57,7 @@ class ConfirmChannel:
 
     # ------------------------------------------------------------ 问
 
-    def ask(self, title: str, message: str, *, default: bool = False) -> bool:
+    def ask(self, title: str, message: str, *, default: bool = False) -> bool | str:
         """把问题推给浏览器，阻塞等答案；等不到就回 ``default``。
 
         调用方是"点开始运行"那条 HTTP 请求线程，不是跑批 worker —— 所以这里等住
@@ -84,7 +84,7 @@ class ConfirmChannel:
         self._emit()
         if not answered or got is None:
             return default
-        return bool(got)
+        return "new" if got == "new" else bool(got)
 
     # ------------------------------------------------------------ 答
 
@@ -92,9 +92,14 @@ class ConfirmChannel:
         """浏览器交回答案。返回是否命中一条挂着的确认（没命中要回 400）。"""
         with self._lock:
             entry = self._pending.get(str(cid or ""))
-            if entry is None:
+            if entry is None or self._clock() >= entry["expires_at"]:
                 return False
-            entry["answer"] = bool(accept)
+            if accept == "new" and entry["title"] == "断点续传":
+                entry["answer"] = "new"
+            elif isinstance(accept, bool):
+                entry["answer"] = accept
+            else:
+                return False
             self._pending.pop(str(cid), None)
         entry["event"].set()
         self._emit()

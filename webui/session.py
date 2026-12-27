@@ -151,6 +151,7 @@ class RunSession:
         # 默认关 —— 与 CLI 同一默认；Web 端没有 drift/alpha 开关，CLI 的互斥在这里
         # 结构性不存在。
         self.quota: bool = False
+        self.max_attempts: int | None = None
         # 降级定位（v4.4 --fallback-locate）：主选择器失配（平台改版）时用题干/属性
         # 锚点重定位重试一次。默认关 —— 与 CLI 同一默认。
         self.fallback_locate: bool = False
@@ -167,6 +168,13 @@ class RunSession:
         # ---- 探测结果与权重表 ----
         self.questions: list[dict[str, Any]] = []
         self.weight_texts: dict[int, str] = {}
+        self.sources: dict[int, str] = {}
+        self.url_revision = 0
+        self.attempt_count = 0
+        self.attempt_limit = 0
+        self.unknown_count = 0
+        self.pending_config: list[int] = []
+        self.pending_reasons: dict[int, str] = {}
 
         # ---- 确认反向通道（设计稿 §10 步骤 6）----
         # 推的是"整份快照"而不是单独一个 confirm 事件：对话框的内容因此只有
@@ -216,7 +224,16 @@ class RunSession:
         """带校验的单字段写入。校验失败抛 ``ValidationError``。"""
         with self._lock:
             if name == "url":
-                self.url = self._validated_url(value)
+                url = self._validated_url(value)
+                if url != self.url:
+                    self.url_revision += 1
+                if self.url and url != self.url:
+                    self.questions.clear()
+                    self.weight_texts.clear()
+                    self.sources.clear()
+                    self.pending_config.clear()
+                    self.pending_reasons.clear()
+                self.url = url
             elif name == "count":
                 self.count = self._validated_count(value)
             elif name == "browser":
@@ -228,6 +245,8 @@ class RunSession:
                 self.no_record_text = bool(value)
             elif name == "manual_submit":
                 self.manual_submit = bool(value)
+            elif name == "max_attempts":
+                self.max_attempts = None if value in ("", None) else self._validated_count(value)
             elif name == "quota":
                 self.quota = bool(value)
             elif name == "fallback_locate":
@@ -275,9 +294,10 @@ class RunSession:
                 "browser": self.browser,
                 "use_uc": self.use_uc,
                 "no_record_text": self.no_record_text,
-            "manual_submit": self.manual_submit,
-            "quota": self.quota,
-            "fallback_locate": self.fallback_locate,
+                "manual_submit": self.manual_submit,
+                "quota": self.quota,
+                "max_attempts": self.max_attempts,
+                "fallback_locate": self.fallback_locate,
             }
 
     # ------------------------------------------------------------ 运行态
@@ -366,6 +386,8 @@ class RunSession:
                 "fail": fail,
                 "round": current_round,
                 "total": total_rounds,
+                "attempts": {"used": self.attempt_count, "limit": self.attempt_limit,
+                             "unknown": self.unknown_count},
                 "percent": (current_round / total_rounds * 100) if total_rounds else 0.0,
             },
         )
@@ -393,6 +415,9 @@ class RunSession:
         from webui.weights import default_text_for
 
         with self._lock:
+            if self.questions and questions != self.questions:
+                self.weight_texts.clear()
+                self.sources.clear()
             self.questions = list(questions)
             for q in questions:
                 qi = q.get("q")
@@ -412,6 +437,11 @@ class RunSession:
                 "type": str(q.get("type", "")),
                 "label": type_label(q.get("type")),
                 "n": scale_label(q),
+                "title": str(q.get("title") or ""),
+                "choices": q.get("choice_labels") or q.get("choices") or [],
+                "source": self.sources.get(int(q["q"]), "默认") +
+                          (" · " + str(q.get("branch_reason") or "分支待确认")
+                           if q.get("conditional") else ""),
                 "text": self.weight_texts.get(int(q["q"]), ""),
             }
             for q in self.questions
@@ -445,6 +475,8 @@ class RunSession:
                 "status_tone": STATUS_COLORS.get(self.status, "neutral"),
                 "running": self.running,
                 "busy": sorted(self.busy),
+                "attempts": {"used": self.attempt_count, "limit": self.attempt_limit,
+                             "unknown": self.unknown_count},
                 "counts": {
                     "success": self.success_count,
                     "fail": self.fail_count,
@@ -452,6 +484,8 @@ class RunSession:
                     "total": self.total_rounds,
                 },
                 "questions": len(self.questions),
+                "pending_config": list(self.pending_config),
+                "pending_reasons": dict(self.pending_reasons),
                 "confirms": self.confirms.pending(),
                 "table": self.table_rows(),
                 "log_lines": self._log_seq,

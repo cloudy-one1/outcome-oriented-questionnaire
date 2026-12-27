@@ -55,7 +55,7 @@ from .exceptions import (
     format_exc_log,
     raise_non_recoverable,
 )
-from .models import RunState, SubmitOutcome
+from .models import RunState, SubmitOutcome, attempt_budget
 from .platforms import unsupported_url_notice
 
 from . import anchoring  # v4.5 锚点未命中提示：去重窗口按批次复位
@@ -273,7 +273,7 @@ def run_batch(
     V2.4 参数（断点续传 --resume，仅当未传 ``state`` 时生效）：
         resume_run_id : 非 None 时复用该 runs 行（不新建），计数在其上累计。
         resume_done   : 上次已完成的成功份数（success_count 绝对起点；
-                        submission_index 从 resume_done+1 接续编号）。
+                        submission_index 从 resume_done+resume_fail+1 接续编号）。
         resume_fail   : 上次已累计的失败份数（fail_count 绝对起点）。
     V2.2 参数（审查整改）：
         no_record_text : True 时填空题答案不会写入 SQLite（隐私保护，避免
@@ -328,6 +328,7 @@ def run_batch(
         )
     finally:
         set_active_batch_config(None)
+        quota.enable(False)
 
 
 def _run_batch_inner(
@@ -391,7 +392,20 @@ def _run_batch_inner(
     # 首次创建浏览器实例
     driver_kwargs = {"use_uc": use_uc, "headless": headless,
                      "user_data_dir": user_data_dir}
-    driver = create_driver(browser, **driver_kwargs)
+    done = state.success_count if state is not None else resume_done
+    failed = state.fail_count if state is not None else resume_fail
+    previous_id = state.run_id if state is not None else resume_run_id
+    attempts_cap = (state.attempts_cap if state is not None else
+                    attempt_budget(total_submissions, target_success, max_attempts, done, failed))
+    replaying = reverse_fill.replaying()
+    if previous_id is not None and history_db is not None and hasattr(history_db, "replay_progress"):
+        if history_db.replay_progress(previous_id) and not replaying:
+            raise reverse_fill.ReplayBlocked("历史批次是回放任务，须核对原文件")
+    reverse_fill.prepare_batch(history_db, previous_id, done, failed)
+    if attempts_cap <= 0 or (target_success and done >= total_submissions):
+        _log("[达成] 已达目标" if done >= total_submissions else "[上限] 次数耗尽，未启动浏览器")
+        return done, failed
+    driver = None
 
     # V2.4 修复：人工介入锁贯穿整轮批次（验证码等待期间 pipeline 依赖它避免误判超时）。
     # 此前 v2.3 重构后本函数从未创建 lock 也未传入 run_one_submission，
@@ -406,7 +420,7 @@ def _run_batch_inner(
     # 审查 P3-4 修正口径：两个分支的上限都是**尝试次数**语义，而上一次批次已经
     # 用掉 done+fail 次尝试。此前只减 done，续传后总尝试数会凭空多出 fail 次
     # （计划 20 份、已完成 12、失败 3 → 旧算法再给 8 次 = 合计 23 次）。
-    consumed_attempts = int(resume_done) + int(resume_fail)
+
     # 每份问卷各自清零分布统计：开着纠正时不清，上一份问卷的落地比例会来管这一份
     distribution.start_run()
     # v4.2 配额调度（--quota）：每批各建各的账本；N = 目标成功份数
@@ -417,16 +431,9 @@ def _run_batch_inner(
     # v4.5：锚点未命中提示的去重窗口按**批次**复位 —— 长驻宿主（webui）里第二批
     # 的失配不能再被第一批的集合压住，那等于静默降级成等权还没人知道
     anchoring.reset_reported_anchors()
-    attempts_cap: int
     if target_success:
-        base_cap = int(max_attempts) if max_attempts else (int(total_submissions) * 2)
-        attempts_cap = max(1, base_cap - consumed_attempts)
-        _log(
-            f"[模式] 目标成功数 = {total_submissions}，最大尝试次数 = {attempts_cap}"
-            + ("（不记录填空文本）" if no_record_text else "")
-        )
-    else:
-        attempts_cap = max(0, int(total_submissions) - consumed_attempts)
+        _log(f"[模式] 目标成功数 = {total_submissions}，最大尝试次数 = {attempts_cap}"
+             + ("（不记录填空文本）" if no_record_text else ""))
 
     # V2.3 命名整改（建议第四章）：用 RunState 集中管理批次状态,
     # 替代散落的 success/fail/unknown_count/is_interrupted/run_id 等局部变量
@@ -511,6 +518,19 @@ def _run_batch_inner(
         异常（后两者在下面的 except 分支里同样计一次失败尝试）。
         被中断（SubmissionAborted）的那一份不写：它没被消费，续传要重跑。
         """
+        if replaying:
+            if history_db is not None and state.run_id is not None:
+                try:
+                    history_db.finish_replay(state.run_id, submission_idx, final_status,
+                                             reverse_fill.mapping_snapshot())
+                except Exception as exc:
+                    raise_non_recoverable(exc)
+                    raise reverse_fill.ReplayBlocked(
+                        f"数据第 {reverse_fill.source_row()} 行结果保存失败，需人工核对"
+                    ) from exc
+            if final_status == "success":
+                reverse_fill.mark_consumed(submission_idx)
+            return
         if history_db is None or state.run_id is None:
             return
         try:
@@ -525,6 +545,18 @@ def _run_batch_inner(
             ))
 
     try:
+        mode = "quota" if quota_mode else ("target" if target_success else "attempts")
+        if history_db is not None and state.run_id is not None:
+            if hasattr(history_db, "save_limits"):
+                history_db.save_limits(state.run_id, mode, done + failed + attempts_cap, manual_submit)
+            if previous_id is not None and hasattr(history_db, "submission_statuses"):
+                statuses = history_db.submission_statuses(state.run_id)
+                state.unknown_count = list(statuses.values()).count("unknown")
+            if replaying and previous_id is None:
+                history_db.start_replay(state.run_id, reverse_fill.file_digest())
+        elif replaying and history_db is not None:
+            raise reverse_fill.ReplayBlocked("历史写入失败，已停止回放")
+        driver = create_driver(browser, **driver_kwargs)
         # 审查 P2-2：循环上限改为 attempts_cap
         # target_success 模式下 success_count == total_submissions 时也跳出
         while state.current_attempt < state.attempts_cap:
@@ -549,9 +581,12 @@ def _run_batch_inner(
                 _log(f"[达成] 成功数 {state.success_count} 已达目标 "
                      f"{int(total_submissions)}，停止")
                 break
+            reverse_fill.begin_attempt()
             state.advance_attempt()
             # V2.4 续传：displayed_round = resume_start_idx + current_attempt - 1（绝对第几份）
             displayed_idx = state.displayed_round
+            if replaying and history_db is not None and state.run_id is not None:
+                history_db.reserve_row(state.run_id, displayed_idx, reverse_fill.source_row())
             if target_success:
                 prefix = (f"[尝试{displayed_idx} · "
                           f"成功{state.success_count}/{total_submissions}]")
@@ -591,6 +626,10 @@ def _run_batch_inner(
                 break
 
             except (InvalidSessionIdException, NoSuchWindowException):
+                if replaying:
+                    state.mark_unknown()
+                    _record_submission(displayed_idx, "unknown")
+                    raise reverse_fill.ReplayBlocked("浏览器断开，当前行需核对") from None
                 # 浏览器窗口被用户手动关闭，或进程崩溃 —— 重建 driver 后继续
                 _log(f"{prefix} BROWSER_DEAD")
                 _quit_quietly(driver)
@@ -604,6 +643,10 @@ def _run_batch_inner(
                 continue
 
             except WebDriverException as e:
+                if replaying:
+                    state.mark_unknown()
+                    _record_submission(displayed_idx, "unknown")
+                    raise reverse_fill.ReplayBlocked("当前行需核对") from e
                 # V2.5：单轮 WebDriver 异常（TimeoutException 等）降级为该份失败，
                 # 不再冒泡终止整批。此前第 3/17 轮遇到一次网络慢就会让整个批次
                 # 走 mark_crashed → history_status()='failed' → find_resumable_run
@@ -623,6 +666,9 @@ def _run_batch_inner(
                 continue
 
             # --- 统计本轮结果（审查 P1-1：三态判定；V2.3 用 RunState 集中更新） ---
+            # 回放先提交本地事务，再发布成功事件，避免写库失败后显示已完成。
+            if replaying:
+                _record_submission(displayed_idx, outcome)
             if outcome == "success":
                 state.mark_success()
                 _log(f"{prefix} OK")
@@ -641,7 +687,10 @@ def _run_batch_inner(
                 _log(f"{prefix} FAIL")
                 _emit(RoundOutcome(index=displayed_idx, outcome="failed",
                                    message="提交失败", state=state))
-            _record_submission(displayed_idx, outcome)
+            if not replaying:
+                _record_submission(displayed_idx, outcome)
+            if replaying and outcome == "unknown":
+                raise reverse_fill.ReplayBlocked(f"数据第 {reverse_fill.source_row()} 行结果未知，请核对")
             if outcome == "success":
                 quota.note_success()   # v4.2 B2：报告与告警的成功数同逐份成败口径
 
@@ -666,6 +715,9 @@ def _run_batch_inner(
                 abort_check=stop_check,
             )
 
+    except reverse_fill.ReplayBlocked:
+        state.mark_interrupted()
+        raise
     except KeyboardInterrupt:
         # 用户按下 Ctrl+C → 优雅退出（审查 P1-3：标记 interrupted 而非 finished）。
         # v4.2：标记后**继续上抛** —— 此前吞掉后正常返回，批次的 fail==0 时 main
@@ -683,6 +735,10 @@ def _run_batch_inner(
         raise
 
     finally:
+        reason = state.history_status()
+        if reason == "finished" and target_success and state.success_count < total_submissions:
+            reason = "exhausted"
+            _log(f"[上限] 尝试次数已耗尽，目标未达成，缺 {total_submissions - state.success_count} 份")
         # ---- V2：finish_run（无论成功/失败/中断都要写） ----
         if history_db is not None and state.run_id is not None:
             try:
@@ -690,6 +746,8 @@ def _run_batch_inner(
                 # V2.3：状态判定下沉到 RunState.history_status / history_error_message
                 # 审查 P1-3：Ctrl+C → status='interrupted'（区别于 finished/failed）
                 #            历史模块 find_resumable_run 会把 interrupted/running 都视作可恢复
+                if hasattr(history_db, "set_end_reason"):
+                    history_db.set_end_reason(state.run_id, reason)
                 history_db.finish_run(
                     run_id=state.run_id,
                     success_count=state.success_count,
@@ -733,7 +791,8 @@ def _run_batch_inner(
                  "服务端可能已收卷，实际落地比例可能略偏（精确收敛的已知边界）")
 
         # 无论如何都要关闭浏览器，避免进程残留
-        _quit_quietly(driver)
+        if driver is not None:
+            _quit_quietly(driver)
 
     return state.success_count, state.fail_count
 
@@ -748,6 +807,8 @@ def main(argv: list[str] | None = None) -> None:
       argv : 模拟的 sys.argv[1:]；为 None 时使用真实 sys.argv[1:]
     """
     args = parse_args(argv)
+    reverse_fill.end_replay()
+    alpha_plan.end_session()
 
     # v4.2：-n 的哨兵解析必须放在任何消费点之前 —— count_explicit 记录"用户
     # 有没有显式传 -n"，随后把默认值落定供下面 alpha/replay/TOTAL_SUBMISSIONS 用。
@@ -807,7 +868,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # v3.2 真实答卷回放：装载失败必须现在就说，等跑完几份才发现"表根本没读进来"
     # 等于白提交了几份收不回来的数据。
-    if getattr(args, "replay_file", None):
+    if getattr(args, "replay_file", None) and not args.resume:
         try:
             notes = reverse_fill.begin_replay(args.replay_file, args.count)
         except Exception as e:
@@ -868,7 +929,8 @@ def main(argv: list[str] | None = None) -> None:
         except OSError as e:
             # 建议 5.1：磁盘/权限/SQLite 打开失败 → 降级为不记录
             print("  " + format_exc_log(
-                e, action="history 初始化", recovery="降级为本次不记录历史，继续运行",
+                e, action="history 初始化",
+                recovery="取消启动" if args.replay_file or args.resume else "降级为本次不记录历史，继续运行",
                 path=args.history,
             ))
             history_db = None
@@ -877,12 +939,18 @@ def main(argv: list[str] | None = None) -> None:
             raise_non_recoverable(e)
             # 其他异常：仍用降级策略
             print("  " + format_exc_log(
-                e, action="history 初始化", recovery="降级为本次不记录历史，继续运行",
+                e, action="history 初始化",
+                recovery="取消启动" if args.replay_file or args.resume else "降级为本次不记录历史，继续运行",
                 path=args.history,
             ))
             history_db = None
 
     # ---------- V2.4：可选文件日志（logging） ----------
+    if args.replay_file and history_db is None:
+        if args.history:
+            print("[回放] 无法使用指定历史库，已取消启动")
+            _exit_with_history_close(history_db, 2)
+        print("[回放] 未指定历史库，只能在当前进程保留行进度")
     if args.log_file:
         from .logging_setup import setup_logging
         setup_logging(args.log_file)
@@ -928,10 +996,38 @@ def main(argv: list[str] | None = None) -> None:
             # 硬崩后 runs.success_count 停在 0 的老洞由此关闭；老批次无逐份行
             # 时该函数自动退回收尾计数，行为与旧版一致。
             prev_done, prev_fail = history_db.resume_progress(int(prev["id"]))
-            if 0 < prev_done < prev_planned:
+            rid = int(prev["id"])
+            replay = (history_db.replay_progress(rid)
+                      if hasattr(history_db, "replay_progress") else {})
+            if replay and not args.replay_file:
+                print("[回放] 原批次须提供原始文件核对进度，已取消启动")
+                _exit_with_history_close(history_db, 2)
+            if replay or (prev_done + prev_fail > 0 and prev_done < prev_planned):
                 resume_run_id = int(prev["id"])
                 resume_done = prev_done
                 resume_fail = prev_fail
+                limits = (history_db.run_limits(resume_run_id)
+                          if hasattr(history_db, "run_limits") else {})
+                if limits:
+                    statuses = history_db.submission_statuses(rid)
+                    if set(statuses) != set(range(1, prev_done + prev_fail + 1)):
+                        print("[resume] 尝试编号不连续，须先核对历史")
+                        _exit_with_history_close(history_db, 2)
+                    if limits.get("manual"):
+                        if args.headless:
+                            print("[resume] 原批次需要人工确认，不能无头运行")
+                            _exit_with_history_close(history_db, 2)
+                        args.manual_submit = True
+                    args.target_success = limits["mode"] != "attempts"
+                    args.quota = limits["mode"] == "quota"
+                    args.max_attempts = min(limits["max_attempts"], args.max_attempts
+                                            or limits["max_attempts"])
+                    if args.quota and (args.replay_file or args.drift_correct
+                                       or args.alpha_target is not None):
+                        print("[resume] 原批次与当前参数冲突")
+                        _exit_with_history_close(history_db, 2)
+                else:
+                    print("[resume] 旧记录未保存模式或上限，使用当前命令规则")
                 print(
                     f"[resume] 恢复 Run #{resume_run_id}（状态 {prev['status']}）："
                     f"已成功 {resume_done}/{prev_planned} 份"
@@ -940,16 +1036,31 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 if not count_explicit:
                     TOTAL_SUBMISSIONS = prev_planned
-                    print(f"[resume] 沿用上次计划份数 {prev_planned}（显式 -n 可覆盖）")
+                    print(f"[resume] 沿用上次计划份数 {prev_planned}")
+                if limits and not args.target_success:
+                    TOTAL_SUBMISSIONS = min(TOTAL_SUBMISSIONS, limits["max_attempts"])
                 # 权重快照随批次持久化，续传时恢复，保证「最后使用的权重就是用户设置的」
                 # --config 显式给出时以文件为准
                 if not args.config:
                     snap = history_db.deserialize_weight_config(prev)
+                    if ((dict(prev).get("weight_config_json") not in (None, "", "{}") and not snap)
+                            or validate_weight_config(snap)):
+                        print("[resume] 历史权重快照无效，已取消启动")
+                        _exit_with_history_close(history_db, 2)
+                    apply_weight_config(snap, replace=True)
                     if snap:
-                        apply_weight_config(snap, replace=True)
                         print(f"[resume] 已从批次快照恢复权重配置（{len(snap)} 道题）")
             else:
                 print("[resume] 上次批次已完成或无有效进度，按全新批次开始")
+    if args.resume and getattr(args, "replay_file", None):
+        if resume_run_id is None:
+            print("[回放] 无可核对的历史进度，不从首行重新执行")
+            _exit_with_history_close(history_db, 2)
+        try:
+            reverse_fill.begin_replay(args.replay_file, TOTAL_SUBMISSIONS)
+        except (ValueError, OSError, ImportError, RuntimeError) as exc:
+            print(f"[回放] 文件不可读，{exc}")
+            _exit_with_history_close(history_db, 2)
 
     print("=" * 60)
     print(f"问卷 URL : {SURVEY_URL}")
@@ -1045,6 +1156,16 @@ def main(argv: list[str] | None = None) -> None:
         for _ti, (_url, _count) in enumerate(targets, 1):
             if len(targets) > 1:
                 print(f"\n[{_ti}/{len(targets)}] {_url[:70]}（{_count} 份）")
+            reported: list[int] = []
+
+            def remember_run(outcome: RoundOutcome, ids: list[int] = reported) -> None:
+                if outcome.state is not None and outcome.state.run_id is not None:
+                    ids[:] = [int(outcome.state.run_id)]
+
+            report = bool(getattr(args, "report_alpha", False))
+            alpha_target = getattr(args, "alpha_target", None)
+            if alpha_target is not None:
+                alpha_plan.configure(float(alpha_target), _count)
             success, fail = run_batch(
                 _url,
                 _count,
@@ -1065,9 +1186,24 @@ def main(argv: list[str] | None = None) -> None:
                 manual_submit=args.manual_submit,
                 quota_mode=bool(getattr(args, "quota", False)),
                 fallback_locate=bool(getattr(args, "fallback_locate", False)),
+                on_round=remember_run if report else None,
             )
+            if alpha_target is not None and not alpha_plan.ready():
+                print("[信度] 计划未就绪，无法确认本批次执行完成")
+                _exit_with_history_close(history_db, 1)
+            if report:
+                if history_db is None:
+                    _report_reliability(None, dict(WEIGHT_CONFIG))
+                elif reported or resume_run_id is not None:
+                    _report_reliability(history_db, dict(WEIGHT_CONFIG),
+                                        reported[0] if reported else resume_run_id)
+                else:
+                    print("[信度] 未获得本次批次号，跳过统计")
             total_success += success
             total_fail += fail
+    except reverse_fill.ReplayBlocked as exc:
+        print(f"[回放] {exc}")
+        _exit_with_history_close(history_db, 1)
     except KeyboardInterrupt:
         # v4.2：批次内 Ctrl+C 从 run_batch 原样上抛到这里 —— 与预约等待期同一口径，
         # 非零码退出，别让 cron 以为跑成了。run_batch 的 finally 已写完 history
@@ -1080,10 +1216,9 @@ def main(argv: list[str] | None = None) -> None:
         # reverse_fill._session（进程级单例），但显式 end_replay 让 begin/end
         # 成对 —— 未来长驻宿主复用 main 时，上一份问卷的回放会话不会漏进下一批。
         reverse_fill.end_replay()
+        alpha_plan.end_session()
     print(f"运行结束 — 成功 {total_success}, 失败 {total_fail}"
           + (f"（共 {len(targets)} 份问卷）" if len(targets) > 1 else ""))
-    if getattr(args, "report_alpha", False):
-        _report_reliability(history_db, dict(WEIGHT_CONFIG))
 
     print_drift_report()
 

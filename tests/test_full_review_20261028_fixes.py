@@ -496,7 +496,7 @@ def test_p1_7_old_v3_db_migration_adds_heartbeat_column() -> None:
         try:
             cols = {r[1] for r in db._conn.execute("PRAGMA table_info(runs)").fetchall()}
             assert "heartbeat_at" in cols
-            assert db._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db._conn.execute("PRAGMA user_version").fetchone()[0] == 7
             # 老行刚被打开时不算过期（started_at=现在），reap 不动它
             assert db.reap_stale_runs(stale_after_minutes=60) == 0
         finally:

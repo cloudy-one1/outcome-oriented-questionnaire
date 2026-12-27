@@ -454,7 +454,9 @@ def test_peek_advances_per_submission() -> None:
     table = fixture_table()
     queue = ReplayQueue(table)
     assert queue.peek(1) == table[0]
+    queue.mark_consumed(1)
     assert queue.peek(2) == table[1]
+    queue.mark_consumed(2)
     assert queue.peek(3) == table[2]
 
 
@@ -464,6 +466,7 @@ def test_exhausted_queue_returns_none_and_reports() -> None:
     assert queue.remaining == 3
     for i in (1, 2, 3):
         queue.peek(i)
+        queue.mark_consumed(i)
     assert queue.exhausted
     assert queue.peek(4) is None, "行用尽 → None，调用方回退正常生成"
     queue.mark_consumed(4)
@@ -474,7 +477,7 @@ def test_failed_submission_does_not_consume_a_second_row() -> None:
     table = fixture_table()
     queue = ReplayQueue(table)
     attempt1 = queue.peek(1)
-    queue.peek(2)                     # 下一份已经拿到第 2 行
+    assert queue.peek(2) == attempt1
     assert queue.peek(1) == attempt1  # 第 1 份失败重投，仍是第 1 行
     assert queue.consumed_indices == set()
     queue.mark_consumed(1)
@@ -485,6 +488,7 @@ def test_skip_lets_a_resumed_batch_continue_where_it_stopped() -> None:
     table = fixture_table()
     queue = ReplayQueue(table, skip=2)
     assert queue.peek(8) == table[2]
+    queue.mark_consumed(8)
     assert queue.remaining == 0
 
 
@@ -512,7 +516,7 @@ def test_preflight_reports_sample_shortfall() -> None:
     lines = preflight(fixture_table(), QUESTIONS, target_submissions=20)
     hits = [ln for ln in lines if "答卷表只有 3 行" in ln]
     assert len(hits) == 1
-    assert "第 4 份" in hits[0] and "回退正常生成" in hits[0]
+    assert "第 4 份" in hits[0] and "严格回放会停止" in hits[0]
 
 
 def test_preflight_silent_when_enough_samples() -> None:
@@ -532,7 +536,7 @@ def test_preflight_lists_questions_that_have_no_column() -> None:
     """探测到了、表里却没有对应列的题也要讲出来 —— 它不会报错，只会安静地随机生成。"""
     extra = list(QUESTIONS) + [{"q": 9, "type": "text", "field": None, "title": "备注"}]
     lines = preflight(fixture_table(), extra)
-    assert any("Q9" in ln and "照旧随机生成" in ln for ln in lines)
+    assert any("Q9" in ln and "停止回放" in ln for ln in lines)
 
 
 def test_preflight_on_empty_table_does_not_raise() -> None:
@@ -558,7 +562,7 @@ def test_preflight_without_columns_emits_no_column_warnings() -> None:
     lines = preflight(fixture_table(), [], target_submissions=99,
                       with_columns=False)
     assert not [ln for ln in lines if "不回放" in ln or "照旧随机生成" in ln]
-    assert any("回退" in ln for ln in lines), "行数提示是表级的，仍要发"
+    assert any("停止" in ln for ln in lines), "行数提示是表级的，仍要发"
 
 
 # ===========================================================================
@@ -626,7 +630,7 @@ def test_begin_replay_reports_a_short_table_before_the_run_starts() -> None:
     try:
         assert reverse_fill.replaying() is True
         assert reverse_fill.remaining_rows() == 3
-        assert any("99" in n and "回退" in n for n in notes), notes
+        assert any("99" in n and "停止" in n for n in notes), notes
     finally:
         reverse_fill.end_replay()
     assert reverse_fill.replaying() is False
@@ -644,21 +648,16 @@ def test_answer_for_question_is_none_when_replay_is_off() -> None:
 
 
 def test_answer_for_question_needs_a_submission_index(replay_on) -> None:
-    assert reverse_fill.answer_for_question(_q(1), None) is None
+    with pytest.raises(reverse_fill.ReplayBlocked):
+        reverse_fill.answer_for_question(_q(1), None)
 
 
-def test_exhausted_table_falls_back_to_generation(replay_on, capsys) -> None:
-    """队列是游标不是查表：同一个 submission_index 反复问拿同一行，新 index 才前进。
-
-    样例表 3 行 → 前三个 index 各拿一行，第四个开始没有行，交回正常随机。
-    """
+def test_strict_replay_stops_when_table_is_exhausted(replay_on) -> None:
     for index in (1, 2, 3):
         assert reverse_fill.answer_for_question(_q(1), index) is not None
-    assert reverse_fill.answer_for_question(_q(1), 4) is None
-    assert reverse_fill.answer_for_question(_q(1), 5) is None
-    assert reverse_fill.answer_for_question(_q(1), 1) is not None, "已分过行的 index 必须还拿原来那行"
-    out = capsys.readouterr().out
-    assert out.count("答卷表已用尽") == 1, f"同一道题的降级只该说一次:\n{out}"
+        reverse_fill.mark_consumed(index)
+    with pytest.raises(reverse_fill.ReplayBlocked, match="答卷表已用尽"):
+        reverse_fill.answer_for_question(_q(1), 4)
 
 
 def test_mark_consumed_advances_only_on_success(replay_on) -> None:
@@ -672,4 +671,4 @@ def test_reset_for_survey_drops_the_per_question_binding_cache(replay_on) -> Non
     session = reverse_fill._session
     assert session is not None and session._plans
     reverse_fill.reset_for_survey()
-    assert session._plans == {} and session._noted == set()
+    assert session._plans == {}

@@ -291,3 +291,8 @@ def test_missing_submit_button_is_not_an_error(clock: FakeTime) -> None:
     assert _run(_NoButton(
         success=False, urls=["https://x#0"]
     ), timeout=2.0) == SUBMIT_FAILED
+
+
+def test_stop_after_click_does_not_claim_nothing_was_submitted(clock: FakeTime) -> None:
+    driver = FakeDriver(success=False, clicked=True)
+    assert _run(driver, stop_check=lambda: True) == SUBMIT_UNKNOWN

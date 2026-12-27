@@ -545,6 +545,7 @@ class _Session:
     total: int
     plan: Optional[Plan] = None
     built: bool = False
+    structure: dict[int, tuple] = field(default_factory=dict)
     notes_shown: bool = False
     submission_index: Optional[int] = None
 
@@ -572,6 +573,7 @@ def reset_survey() -> None:
     """
     if _session is not None:
         _session.plan = None
+        _session.structure.clear()
         _session.built = False
         _session.submission_index = None
 
@@ -620,6 +622,31 @@ def _quotas(weights: Sequence[float], n: int) -> list[int]:
     return base
 
 
+def ready() -> bool:
+    return _session is not None and _session.built and _session.plan is not None
+
+
+def _identity(q: Mapping[str, Any]) -> tuple:
+    return (q.get("title"), q.get("type"), tuple(q.get("choices") or []),
+            tuple(q.get("choice_labels") or []), q.get("scale_min"), q.get("scale"))
+
+
+def check_loaded_structure(questions: Sequence[Mapping[str, Any]]) -> str:
+    """A plan built earlier is invalid if any declared item disappears or changes."""
+    session = _session
+    if not session or not session.built:
+        return ""
+    known = {int(q["q"]): q for q in questions}
+    invalid = [i for i, expected in session.structure.items()
+               if i not in known or known[i].get("conditional") or known[i].get("branch_pending")
+               or _identity(known[i]) != expected]
+    if invalid or len(known) != len(questions):
+        session.built = False
+        session.plan = None
+        return f"题号重复或维度题发生变化，计划已停止，请核对 {invalid}"
+    return ""
+
+
 def ensure_plan(questions: Sequence[Mapping[str, Any]]) -> list[str]:
     """第一次拿到探测结果时建计划；建不出来就返回一句人话说明为什么不建。
 
@@ -629,7 +656,6 @@ def ensure_plan(questions: Sequence[Mapping[str, Any]]) -> list[str]:
     session = _session
     if session is None or session.built:
         return []
-    session.built = True
     if session.total < MIN_SAMPLES:
         return [f"[信度] 本次只投 {session.total} 份，少于 {MIN_SAMPLES} 份 "
                 "→ 样本不够，一维搜索是在拟合噪声，不建计划"]
@@ -643,6 +669,8 @@ def ensure_plan(questions: Sequence[Mapping[str, Any]]) -> list[str]:
     reverse = set(reverse_from_config(effective_weight_config()))
 
     by_qnum = {int(q["q"]): q for q in questions if q.get("q") is not None}
+    if len(by_qnum) != len(questions):
+        return ["[信度] 题号缺失或重复，无法核对全卷"]
     specs: list[ItemSpec] = []
     items: list[int] = []
     for name, qnums in declared.items():
@@ -652,8 +680,10 @@ def ensure_plan(questions: Sequence[Mapping[str, Any]]) -> list[str]:
         for qnum in qnums:
             q = by_qnum.get(qnum)
             if q is None:
-                return [f"[信度] 维度「{name}」声明的 Q{qnum} 在这份问卷上没探测到 "
-                        "→ 计划与题量对不上，整批退回加权随机"]
+                return [f"[信度] 维度「{name}」声明的 Q{qnum} 在当前已加载结构中没探测到 "
+                        "→ 结构待确认，未建立计划"]
+            if q.get("conditional") or q.get("branch_pending"):
+                return [f"[信度] Q{qnum} 所属条件分支待确认，未建立计划"]
             if str(q.get("type", "")).lower() not in PARTICIPATING_TYPES:
                 return [f"[信度] Q{qnum}（维度「{name}」）是 "
                         f"{q.get('type')} 题，不能等距计分 → 不建计划"]
@@ -673,6 +703,8 @@ def ensure_plan(questions: Sequence[Mapping[str, Any]]) -> list[str]:
     except ValueError as exc:
         return [f"[信度] 计划建不出来：{exc}"]
     session.plan = plan
+    session.structure = {i: _identity(by_qnum[i]) for i in items}
+    session.built = True
     notes = [f"[信度] 计划已建：{len(set(items))} 题参与，目标 α = "
              f"{session.alpha_target:.2f}，计划 α = "
              + ("不可计算" if plan.alpha_planned is None

@@ -67,7 +67,7 @@ def start(session, *, rounds=()):
             kwargs["on_round"](outcome)
 
     svc = WebService(session, run_batch_fn=recorder,
-                     history_db_cls=lambda _p: None)
+                     history_db_cls=None)
     svc.start_run()
     assert svc.wait_for_run(5), "worker 没收尾 = 这条用例在等一个不会来的人"
     assert len(seen) == 1, f"应该恰好交出去一次，实际 {len(seen)} 次"
@@ -102,7 +102,7 @@ def test_the_form_becomes_exactly_this_run_state(tmp_path) -> None:
     args, kwargs = start(session)
     state = kwargs["state"]
     assert args == (URL, 7), "位置参数错位等于换一份问卷去跑"
-    assert (state.total_target, state.attempts_cap, state.resume_start_idx) == (7, 7, 1)
+    assert (state.total_target, state.attempts_cap, state.resume_start_idx) == (7, 14, 1)
     assert (state.browser, state.use_uc, state.no_record_text) == ("chrome", True, True)
     assert state.survey_url == URL
     assert state.success_count == 0 and state.fail_count == 0
@@ -142,7 +142,7 @@ def test_the_stop_button_reaches_the_engine_through_this_callable(tmp_path) -> N
         svc.request_stop()
         seen.append(kwargs["stop_check"]())          # 按下去之后立刻可读
 
-    svc = WebService(session, run_batch_fn=recorder, history_db_cls=lambda _p: None)
+    svc = WebService(session, run_batch_fn=recorder, history_db_cls=None)
     svc.start_run()
     assert svc.wait_for_run(5)
     assert seen == [False, True], f"停止信号没穿过 stop_check：{seen}"
@@ -187,7 +187,7 @@ def test_the_progress_shows_exactly_these_numbers(tmp_path, resume_start_idx,
                          use_uc=False, survey_url=URL)
     run_state.current_attempt = current_attempt
     svc = WebService(session, run_batch_fn=lambda *_a, **_k: None,
-                     history_db_cls=lambda _p: None)
+                     history_db_cls=None)
     svc._state = run_state
     svc._sync_progress()
 
@@ -263,7 +263,7 @@ def test_exporting_writes_exactly_this_document(tmp_path) -> None:
     session, _events = make(tmp_path)
     svc = WebService(session, save_weight_config=save_weight_config,
                      load_weight_config=load_weight_config,
-                     history_db_cls=lambda _p: None)
+                     history_db_cls=None)
     session.set_field("url", URL)
     session.set_questions([dict(q) for q in QUESTIONS])
     session.set_weight_texts(dict(TEXTS))
@@ -292,7 +292,7 @@ def test_what_this_host_exports_this_host_reads_back(tmp_path) -> None:
     session, _events = make(tmp_path)
     svc = WebService(session, save_weight_config=save_weight_config,
                      load_weight_config=load_weight_config,
-                     history_db_cls=lambda _p: None)
+                     history_db_cls=None)
     session.set_field("url", URL)
     session.set_questions([dict(q) for q in QUESTIONS])
     session.set_weight_texts(dict(TEXTS))
@@ -324,17 +324,18 @@ def test_importing_replaces_weights_and_says_this_number(tmp_path) -> None:
     # 必须靠一个**在这份文件之外的旧状态**才看得出来。
     config_module.WEIGHT_CONFIG.update({5: {"type": "single", "weights": [1, 1]}})
     session.set_questions([dict(QUESTIONS[0])])
-    svc = WebService(session, history_db_cls=lambda _p: None,
+    svc = WebService(session, history_db_cls=None,
                      save_weight_config=save_weight_config,
                      load_weight_config=load_weight_config)
     svc.import_config(path)
     assert sorted(config_module.WEIGHT_CONFIG) == [1, 9], "没整体替换 = 上一份配置残留"
-    assert session.weight_texts[1] == "0.2500,0.7500"
+    assert session.pending_config == [1, 9]
+    assert session.weight_texts[1] == "0.3333,0.3333,0.3333"
     assert session.weight_texts[9] == "0.5000,0.5000", "表上没有的行号也要记下"
     assert [r["q"] for r in session.table_rows()] == [1], "记下不等于凭空多一行"
     texts = [r["text"] for r in session.log_lines]
     assert any("配置载入 · 校验通过" in t for t in texts), texts
-    assert any("配置 2 道 · 同步到表格 1 道" in t for t in texts), texts
+    assert any("配置 2 道 · 同步到表格 0 道" in t for t in texts), texts
     svc.close_db()
 
 
@@ -349,7 +350,7 @@ def test_a_default_config_is_loaded_at_startup_without_a_word(tmp_path) -> None:
     config_module.WEIGHT_CONFIG.clear()
     svc = WebService(session, save_weight_config=save_weight_config,
                      load_weight_config=load_weight_config,
-                     history_db_cls=lambda _p: None)
+                     history_db_cls=None)
 
     svc.auto_load_default_config()
     assert not session.log_lines, "没有默认文件也要安静，否则每次启动一条假错"
@@ -371,7 +372,7 @@ def test_a_default_config_is_loaded_at_startup_without_a_word(tmp_path) -> None:
     same_tree = make(tmp_path, config_io=False)[0]
     WebService(same_tree, save_weight_config=save_weight_config,
                load_weight_config=None,
-               history_db_cls=lambda _p: None).auto_load_default_config()
+               history_db_cls=None).auto_load_default_config()
     assert not same_tree.log_lines, "config_io 没加载时同样要静默跳过"
     svc.close_db()
 
@@ -405,7 +406,7 @@ def test_a_qr_import_walks_this_sequence(tmp_path) -> None:
     """扫码：先说"正在解析"，成功/失败各说一句，并且 busy 要收回去。"""
     session, _events = make(tmp_path)
     svc = WebService(session, decode_qr=lambda _p: URL,
-                     history_db_cls=lambda _p: None)
+                     history_db_cls=None)
     svc.import_qr("qr.png")
     lines = [(r["tag"], r["text"]) for r in session.log_lines]
     assert ("INFO", "正在解析二维码: qr.png") in lines
@@ -415,7 +416,7 @@ def test_a_qr_import_walks_this_sequence(tmp_path) -> None:
 
     session2, _ev2 = make(tmp_path, sub="web2")
     svc2 = WebService(session2, decode_qr=lambda _p: None,
-                      history_db_cls=lambda _p: None)
+                      history_db_cls=None)
     before = session2.url
     svc2.import_qr("qr.png")
     assert any("未识别到二维码内容" in r["text"] for r in session2.log_lines)
@@ -428,7 +429,7 @@ def test_a_qr_import_walks_this_sequence(tmp_path) -> None:
 def test_a_missing_qr_module_refuses_without_doing_anything(tmp_path) -> None:
     """二维码模块整个没加载：一句拒绝，不解析、不改 URL、不留 busy。"""
     session, _events = make(tmp_path)
-    svc = WebService(session, decode_qr=None, history_db_cls=lambda _p: None)
+    svc = WebService(session, decode_qr=None, history_db_cls=None)
     svc.import_qr("qr.png")
     assert [r["text"] for r in session.log_lines] == ["二维码模块未加载，无法导入"]
     assert session.url == "" and not session.is_busy("qr")

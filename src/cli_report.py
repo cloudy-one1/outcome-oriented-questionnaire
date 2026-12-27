@@ -16,7 +16,7 @@ from typing import Any
 from . import reliability
 
 
-def _report_reliability(history_db: Any, weight_config: dict) -> None:
+def _report_reliability(history_db: Any, weight_config: dict, run_id: int | None = None) -> None:
     """批次结束后报**实测** α（v3.2 B3-P0：只测不改，先看现状值不值得做控制）。
 
     读的是历史库而不是计划表 —— 设计稿 §3 的核心判断：计划上的 α 不需要测，
@@ -25,11 +25,12 @@ def _report_reliability(history_db: Any, weight_config: dict) -> None:
     if history_db is None:
         print("[信度] 没开历史库（-H / --history），无数据可测 → 跳过")
         return
-    runs = history_db.query_runs(limit=1)
-    if not runs:
-        print("[信度] 历史库里没有批次记录 → 跳过")
-        return
-    run_id = int(runs[0]["id"])
+    if run_id is None:
+        runs = history_db.query_runs(limit=1)
+        if not runs:
+            print("[信度] 历史库里没有批次记录 → 跳过")
+            return
+        run_id = int(runs[0]["id"])
     dims = reliability.dimensions_from_config(weight_config)
     reverse = reliability.reverse_from_config(weight_config)
     how = "维度取自权重配置里声明的 dimension"

@@ -310,7 +310,8 @@ def test_config_export_is_a_download_and_leaves_no_server_copy(api):
     assert resp.headers["Content-Disposition"].startswith("attachment")
     doc = json.loads(resp.body.decode("utf-8"))
     # JSON 的键只能是字符串，导出形态与 Tk 那份 save_weight_config 一致
-    assert doc["questions"] == {"1": {"type": "single", "weights": [0.5, 0.5]}}
+    assert doc["schema_version"] == "3.0"
+    assert doc["config"] == {"1": {"type": "single", "weights": [0.5, 0.5]}}
     assert doc["meta"]["survey_url"] == session.url[:200]
 
 

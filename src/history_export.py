@@ -27,7 +27,7 @@ RUNS_HEADER = ["id", "started_at", "finished_at", "status", "survey_url",
 
 ANSWERS_HEADER = ["run_id", "submission_index", "question_number",
                   "question_type", "options_selected", "text_answer",
-                  "elapsed_ms", "created_at"]
+                  "elapsed_ms", "created_at", "final_status", "answer_source"]
 
 
 def csv_safe(value: Any) -> str:
@@ -68,7 +68,8 @@ def answers_rows(answers: Iterable[Mapping[str, Any]]) -> list[list[Any]]:
          a.get("question_type"),
          csv_safe(_selected_to_text(a.get("options_selected"))),
          csv_safe(a.get("text_answer")),
-         a.get("elapsed_ms"), a.get("created_at")]
+         a.get("elapsed_ms"), a.get("created_at"), csv_safe(a.get("final_status", "unrecorded")),
+         csv_safe(a.get("answer_source", "unverified"))]
         for a in answers
     ]
 

@@ -143,7 +143,7 @@ WHERE id NOT IN (
 """
 
 # 目标 schema 版本（写入 SQLite 的 ``PRAGMA user_version``）
-_SCHEMA_VERSION: int = 4
+_SCHEMA_VERSION: int = 7
 
 
 def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -219,11 +219,44 @@ def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
         conn.execute(_MIGRATION_ADD_HEARTBEAT_COLUMN)
 
 
+def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS run_limits (
+        run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL, max_attempts INTEGER NOT NULL,
+        manual INTEGER NOT NULL, reason TEXT)""")
+
+
+def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS replay_progress (
+        run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+        file_digest TEXT NOT NULL, mapping TEXT NOT NULL DEFAULT '{}',
+        consumed INTEGER NOT NULL DEFAULT 0, pending INTEGER)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS replay_attempts (
+        run_id INTEGER REFERENCES runs(id) ON DELETE CASCADE,
+        submission_index INTEGER, source_row INTEGER NOT NULL,
+        PRIMARY KEY(run_id, submission_index))""")
+
+
 # 迁移脚本表：key = 升级**到**的版本号。只跑一次，跑完写进 user_version。
+def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS replay_reviews (
+        run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        submission_index INTEGER NOT NULL, source_row INTEGER NOT NULL,
+        previous_status TEXT NOT NULL, decision TEXT NOT NULL,
+        reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(run_id, submission_index))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS manual_answers (
+        answer_id INTEGER PRIMARY KEY REFERENCES answers(id) ON DELETE CASCADE,
+        options_selected TEXT, text_answer TEXT)""")
+
+
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     2: _migrate_v1_to_v2,
     3: _migrate_v2_to_v3,
     4: _migrate_v3_to_v4,
+    5: _migrate_v4_to_v5,
+    6: _migrate_v5_to_v6,
+    7: _migrate_v6_to_v7,
 }
 def _require_lastrowid(cur: sqlite3.Cursor, what: str) -> int:
     """取 INSERT 的自增主键；lastrowid 为 None 时给出可定位的报错。
@@ -627,6 +660,135 @@ class SubmissionHistory:
         row = self._query_one(sql, (int(run_id),))
         return int(row["success_count"]) if row else 0
 
+    def run_limits(self, run_id: int) -> dict:
+        row = self._query_one("SELECT * FROM run_limits WHERE run_id=?", (run_id,))
+        return dict(row) if row else {}
+
+    def save_limits(self, run_id: int, mode: str, maximum: int, manual: bool) -> None:
+        with self._locked():
+            self._conn.execute(
+                "INSERT INTO run_limits(run_id,mode,max_attempts,manual) VALUES(?,?,?,?) "
+                "ON CONFLICT(run_id) DO UPDATE SET mode=excluded.mode, "
+                "max_attempts=excluded.max_attempts,manual=MAX(manual,excluded.manual),reason=NULL",
+                (run_id, mode, maximum, int(manual)))
+
+    def set_end_reason(self, run_id: int, reason: str) -> None:
+        with self._locked():
+            self._conn.execute("UPDATE run_limits SET reason=? WHERE run_id=?", (reason, run_id))
+
+    def replay_progress(self, run_id: int) -> dict:
+        row = self._query_one("SELECT * FROM replay_progress WHERE run_id=?", (run_id,))
+        return dict(row) if row else {}
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._locked():
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def start_replay(self, run_id: int, digest: str) -> None:
+        with self._locked():
+            self._conn.execute("INSERT INTO replay_progress(run_id,file_digest) VALUES (?,?)",
+                               (run_id, digest))
+
+    def reserve_row(self, run_id: int, attempt: int, row: int) -> None:
+        with self._transaction():
+            cur = self._conn.execute(
+                "UPDATE replay_progress SET pending=? WHERE run_id=? "
+                "AND pending IS NULL AND consumed=?",
+                (attempt, run_id, row - 1))
+            if cur.rowcount != 1:
+                raise ValueError("回放行进度已变化或待核对")
+            self._conn.execute("INSERT INTO replay_attempts VALUES(?,?,?)", (run_id, attempt, row))
+
+    def finish_replay(self, run_id: int, index: int, outcome: str, mapping: str) -> None:
+        if outcome not in ("success", "failed", "unknown"):
+            raise ValueError("回放结果无效")
+        with self._transaction():
+            cur = self._conn.execute(
+                "UPDATE replay_progress SET consumed=consumed+?,pending=?,mapping=? "
+                "WHERE run_id=? AND pending=?",
+                (int(outcome == "success"), index if outcome == "unknown" else None,
+                 mapping, run_id, index))
+            if cur.rowcount != 1:
+                raise ValueError("回放尝试号与待确认记录不一致")
+            self._conn.execute("INSERT INTO submissions(run_id,submission_index,final_status) "
+                               "VALUES(?,?,?)", (run_id, index, outcome))
+            self._touch_heartbeat_locked(run_id)
+
+    def review_replay(self, run_id: int, attempt: int, source_row: int, decision: str) -> None:
+        """Resolve only the displayed, still pending attempt. Never launch a batch."""
+        if decision not in ("success", "failed"):
+            raise ValueError("核对结论必须为已收到或未收到")
+        with self._transaction():
+            row = self._conn.execute("""
+                SELECT p.consumed, a.source_row, r.status, s.final_status
+                FROM replay_progress p JOIN runs r ON r.id=p.run_id
+                JOIN replay_attempts a ON a.run_id=p.run_id AND a.submission_index=p.pending
+                LEFT JOIN submissions s ON s.run_id=p.run_id AND s.submission_index=p.pending
+                WHERE p.run_id=? AND p.pending=?""", (run_id, attempt)).fetchone()
+            if (not row or row["source_row"] != source_row or row["consumed"] + 1 != source_row
+                    or row["final_status"] not in (None, "unknown")):
+                raise ValueError("待核对记录已变化，请刷新历史")
+            if row["status"] not in ("interrupted", "failed"):
+                raise ValueError("批次尚未停止或已经结束，不能修改")
+            prior = self._conn.execute(
+                "SELECT submission_index, final_status FROM submissions WHERE run_id=? "
+                "AND submission_index<>? ORDER BY submission_index", (run_id, attempt)
+            ).fetchall()
+            if (len(prior) != attempt - 1 or any(r[0] != i or r[1] not in ("success", "failed")
+                                                 for i, r in enumerate(prior, 1))
+                    or sum(r[1] == "success" for r in prior) != row["consumed"]):
+                raise ValueError("历史记录不连续或成功数不一致，请核对原始记录")
+            self._conn.execute(
+                "INSERT INTO replay_reviews(run_id,submission_index,source_row,previous_status,"
+                "decision) VALUES(?,?,?,?,?)",
+                (run_id, attempt, source_row, row["final_status"] or "unrecorded", decision))
+            self._conn.execute(
+                "INSERT INTO submissions(run_id,submission_index,final_status) VALUES(?,?,?) "
+                "ON CONFLICT(run_id,submission_index) DO UPDATE SET final_status=excluded.final_status",
+                (run_id, attempt, decision))
+            done = row["consumed"] + int(decision == "success")
+            self._conn.execute("UPDATE replay_progress SET consumed=?,pending=NULL WHERE run_id=?",
+                               (done, run_id))
+            self._conn.execute("UPDATE runs SET success_count=?,fail_count=? WHERE id=?",
+                               (done, attempt - done, run_id))
+
+    def manual_fields(self, run_id: int, attempt: int, no_record_text: bool) -> dict[str, str]:
+        fields = self._query("SELECT question_number,question_type FROM answers "
+                             "WHERE run_id=? AND submission_index=?", (run_id, attempt))
+        return {str(row[0]): row[1] for row in fields
+                if row[1] in ("single", "multi", "scale", "dropdown", "matrix", "matrix_single")
+                or (row[1] == "text" and not no_record_text)}
+
+    def save_manual_answers(self, run_id: int, attempt: int, values: dict,
+                            no_record_text: bool) -> None:
+        """Preserve original answers. Reject unmatched fields and unexpected data types."""
+        with self._transaction():
+            rows = self._conn.execute(
+                "SELECT id,question_number,question_type FROM answers WHERE run_id=? "
+                "AND submission_index=?", (run_id, attempt)).fetchall()
+            for aid, number, kind in rows:
+                val = values.get(str(number))
+                opts = text = None
+                if kind == "text" and not no_record_text and isinstance(val, str):
+                    text = val
+                elif kind == "dropdown" and isinstance(val, str) and not no_record_text:
+                    text = val
+                elif (kind in ("single", "multi", "scale", "dropdown", "matrix", "matrix_single")
+                      and isinstance(val, list) and all(type(v) is int for v in val)
+                      and (len(val) <= 1 or kind in ("multi", "matrix", "matrix_single"))):
+                    opts = json.dumps(val)
+                else:
+                    continue
+                self._conn.execute("INSERT OR REPLACE INTO manual_answers VALUES(?,?,?)",
+                                   (aid, opts, text))
+
     def record_submission_result(
         self,
         run_id: int,
@@ -763,18 +925,33 @@ class SubmissionHistory:
         run_id: Optional[int] = None,
         question_number: Optional[int] = None,
         limit: int = 5000,
+        success_only: bool = False,
     ) -> list[sqlite3.Row]:
         """查询 answers；可按 run_id / 题号过滤。"""
         clauses: list[str] = []
         params: list[Any] = []
         if run_id is not None:
-            clauses.append("run_id = ?")
+            clauses.append("a.run_id = ?")
             params.append(int(run_id))
         if question_number is not None:
             clauses.append("question_number = ?")
             params.append(int(question_number))
+        if success_only:
+            clauses.append("s.final_status = 'success'")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM answers {where} ORDER BY id ASC LIMIT ?"
+        sql = f"""SELECT a.id,a.run_id,a.submission_index,a.question_number,a.question_type,
+                  CASE WHEN m.answer_id IS NULL THEN a.options_selected ELSE m.options_selected END
+                       AS options_selected,
+                  CASE WHEN m.answer_id IS NULL THEN a.text_answer ELSE m.text_answer END AS text_answer,
+                  a.elapsed_ms,a.created_at, COALESCE(s.final_status, 'unrecorded') AS final_status,
+                  CASE WHEN m.answer_id IS NOT NULL THEN 'manual_observed'
+                       WHEN l.manual=1 THEN 'manual_unverified'
+                       WHEN l.manual=0 THEN 'recorded' ELSE 'unverified' END AS answer_source
+                  FROM answers a LEFT JOIN submissions s
+                  ON a.run_id=s.run_id AND a.submission_index=s.submission_index
+                  LEFT JOIN run_limits l ON a.run_id=l.run_id
+                  LEFT JOIN manual_answers m ON m.answer_id=a.id
+                  {where} ORDER BY a.id ASC LIMIT ?"""
         params.append(int(limit))
         return self._query(sql, params)
 
@@ -793,17 +970,24 @@ class SubmissionHistory:
                 "SELECT * FROM runs ORDER BY started_at DESC, id DESC"
             ).fetchall()
 
-    def export_answers(self) -> list[sqlite3.Row]:
-        """整库 answers，单条查询 —— 取代"按 runs 逐批 query_answers"的 N+1。
+    def export_answers(self, run_id: int | None = None,
+                       success_only: bool = False) -> list[sqlite3.Row]:
+        return self.query_answers(run_id=run_id, limit=-1, success_only=success_only)
 
-        每批一次往返在万级批次上是万次查询；一条 ``ORDER BY id`` 拿全后由调用方
-        按 runs 的顺序分组。整库一次读入内存与逐批读入的峰值同量级（行本来就是
-        全部要进 CSV 的），不新增风险。
-        """
-        with self._locked():
-            return self._conn.execute(
-                "SELECT * FROM answers ORDER BY id ASC"
-            ).fetchall()
+    def attempt_summary(self, run_id: int) -> dict:
+        statuses = self.submission_statuses(run_id)
+        totals = {key: list(statuses.values()).count(key)
+                  for key in ("success", "failed", "unknown")}
+        pending = self._query_one("""
+            SELECT p.pending AS attempt, a.source_row, r.status FROM replay_progress p
+            JOIN runs r ON r.id=p.run_id JOIN replay_attempts a
+            ON a.run_id=p.run_id AND a.submission_index=p.pending WHERE p.run_id=?""", (run_id,))
+        reviews = self._query("SELECT * FROM replay_reviews WHERE run_id=? ORDER BY submission_index",
+                              (run_id,))
+        return {"totals": totals, "statuses": statuses,
+                "pending": dict(pending) if pending else None,
+                "reviews": [dict(row) for row in reviews],
+                "reason": self.run_limits(run_id).get("reason")}
 
     def stats_summary(self) -> dict[str, Any]:
         """全库统计：总运行数、总提交数、总成功率。"""

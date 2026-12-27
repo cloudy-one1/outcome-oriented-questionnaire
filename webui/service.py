@@ -32,10 +32,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from src import config as cfg_module
 from src.config_io import apply_weight_config
 from src.history_export import EXPORTS, build
-from src.models import RunState, normalize_question_type
+from src.models import RunState, attempt_budget, normalize_question_type
 from src.weight_text import parse_weight_texts
 from webui.session import RunSession, ValidationError
 
@@ -143,6 +142,15 @@ def _relative_to(path: str, root: str) -> str:
         return path
 
 
+def compatible_entry(question: dict, entry: dict) -> bool:
+    if normalize_question_type(question.get("type")) != normalize_question_type(entry.get("type")):
+        return False
+    choices = question.get("choices")
+    if choices and entry.get("weights") and len(choices) != len(entry["weights"]):
+        return False
+    return not entry.get("choice_labels") or entry["choice_labels"] == question.get("choice_labels")
+
+
 class WebService:
     """探测 / 扫码 / 配置三件套 / 探测回调。运行循环在步骤 3 之后另说。"""
 
@@ -166,7 +174,7 @@ class WebService:
         spawn: Callable[[Callable[[], None]], None] = _spawn_thread,
         history_db_cls: Any | None = _SubmissionHistory,
         # 默认走 SSE 反向通道（浏览器里答）；测试与别的宿主可以整个换掉
-        confirm: Callable[[str, str], bool] | None = None,
+        confirm: Callable[[str, str], bool | str] | None = None,
         run_batch_fn: Callable[..., None] | None = None,
         join_timeout: float = 30.0,
         page_ready_timeout: int = 25,
@@ -210,6 +218,7 @@ class WebService:
         # count_options / count_weights / pick_* / dimension 等高级字段必须留在
         # 这份结构里，启动重建时合并回去（见 build_weight_config）。
         self._imported_struct: dict[int, dict] | None = None
+        self._bound: dict[int, dict] = {}
 
     # ------------------------------------------------------------ 内部
 
@@ -288,7 +297,7 @@ class WebService:
         except Exception as e:
             self._log(f"另存默认配置失败: {type(e).__name__}: {e}", "FAIL")
 
-    def import_config(self, path: str) -> None:
+    def import_config(self, path: str, *, allow_clear: bool = False) -> None:
         # v4.2 全面审查 P1-3：导入会整体替换全局 WEIGHT_CONFIG，运行中的批次若还
         # 在读全局，一批答案就会混用两份配置。服务端必须自己拦 —— 只禁界面按钮
         # 挡不住直接打 API 的请求。（批次本身已改为读启动时的快照，这是第二道防线；
@@ -296,17 +305,18 @@ class WebService:
         if self.session.running:
             raise ValidationError(
                 "批次运行中不能导入配置（会改变运行规则与统计口径）；请先停止运行")
+        if self._start_lock.locked():
+            raise ValidationError("启动确认中，不能更换配置")
         if not (self.session.availability.config_io and self._load_wc is not None):
-            self._log("未加载 src/config_io，无法导入配置", "FAIL")
-            return
+            raise ValidationError("未加载 src/config_io，无法导入配置")
         if not os.path.exists(path):
-            self._log(f"配置文件不存在: {path}", "FAIL")
-            return
+            raise ValidationError("配置文件不存在")
         try:
             cfg, meta = self._load_wc(path)
         except Exception as e:
-            self._log(f"读取配置失败: {type(e).__name__}: {e}", "FAIL")
-            return
+            raise ValidationError(f"读取配置失败，原设置未动。{e}") from e
+        if not cfg and not allow_clear and (self.session.weight_texts or self._imported_struct):
+            raise ValidationError("空模板将清除当前配置，请先确认清空")
 
         problems = self._validate_wc(cfg) if self._validate_wc else []
         if problems:
@@ -330,21 +340,7 @@ class WebService:
         # 整体替换语义（与 CLI --config 同一份实现）：合并会让上一份配置里
         # 本份没有的题号静默残留，于是"载入配置"的结果取决于你之前载入过什么。
         apply_weight_config(cfg, replace=True)
-
-        # 第 4 列**按配置里的键逐个覆盖，其余行不动** —— 与桌面版同一条语义
-        # （全局是 replace，表上是逐键覆盖；表上没有行的题号也要记下，因为紧接着
-        # 「探测题目」会按行取用。对拍抓到的就是这一格：只写已有的行 = 新会话里
-        # 什么都没写进去，探完之后等权重预填把刚导入的配置盖掉）。
-        texts: dict[int, str] = {}
-        for qi, qcfg in cfg.items():
-            if not isinstance(qcfg, dict):
-                continue
-            rendered = format_weights_for_entry(qcfg)
-            if rendered:
-                texts[int(qi)] = rendered
-        self.session.set_weight_texts(texts)
-        known = {int(q["q"]) for q in self.session.questions if "q" in q}
-        synced = sum(1 for qi in texts if qi in known)
+        synced = self._bind_preset(cfg)
         meta_name = meta.get("name") or os.path.basename(path)
         self._log(
             f"✓ 已载入「{meta_name}」· 配置 {len(cfg)} 道 · 同步到表格 {synced} 道",
@@ -359,7 +355,8 @@ class WebService:
         try:
             self.import_config(path)
         except Exception as e:  # 启动期任何失败都只降级，不拦启动
-            self._log(f"[启动] 自动载入默认配置跳过: {type(e).__name__}: {e}", "WARN")
+            self._log(f"[启动] 自动载入默认配置跳过: {type(e).__name__}: {e}",
+                      "FAIL" if isinstance(e, ValidationError) else "WARN")
 
     # ------------------------------------------------------------ 二维码
 
@@ -406,9 +403,10 @@ class WebService:
         self.session.begin_command("detect")
         self.session.set_status(DETECT_STATUS)
         self._log("正在连接问卷页面，探测题目结构...", "HEADER")
-        self._spawn(lambda: self._detect_worker(url))
+        revision = self.session.url_revision
+        self._spawn(lambda: self._detect_worker(url, revision))
 
-    def _detect_worker(self, url: str) -> None:
+    def _detect_worker(self, url: str, revision: int | None = None) -> None:
         driver = None
         try:
             create = self._create_driver
@@ -423,10 +421,17 @@ class WebService:
                 return
             if not self._locate_question_area(driver):
                 return
-            questions = detect(driver)
+            if detect is _detect_questions:
+                from src.detection import inspect_loaded_questions
+                questions = inspect_loaded_questions(driver)
+            else:
+                questions = detect(driver)
             driver.switch_to.default_content()
             if not questions:
                 self._log("未探测到任何题目", "FAIL")
+                return
+            if self.session.url.strip() != url or (revision is not None and revision != self.session.url_revision):
+                self._log("问卷已切换，忽略上一个地址的探测结果", "WARN")
                 return
             self.on_questions_detected(questions)
         except Exception as e:
@@ -476,7 +481,19 @@ class WebService:
         return False
 
     def on_questions_detected(self, questions: list[dict]) -> None:
-        self.session.set_questions(questions)
+        sess = self.session
+        if sess.questions and sess.questions != questions and not sess.pending_config:
+            # Rebind only actual edits. A default row is not a user preset.
+            from webui.weights import default_text_for
+            previous = self.build_weight_config()
+            edited = {q["q"] for q in sess.questions
+                      if sess.weight_texts.get(q["q"]) != default_text_for(q)}
+            self._imported_struct = {i: v for i, v in previous.items()
+                                     if i in edited or i in self._bound}
+        identical = sess.questions == questions
+        sess.set_questions(questions)
+        if not identical:
+            self._bind_preset(self._imported_struct or {})
         counts: dict[str, int] = {}
         for q in questions:
             bucket = _TYPE_LABELS.get(normalize_question_type(q.get("type")))
@@ -484,6 +501,12 @@ class WebService:
                 counts[bucket] = counts.get(bucket, 0) + 1
         summary = "、".join(f"{v} {k}" for k, v in counts.items()) or "未识别题型"
         self._log(f"探测完成，共 {len(questions)} 题（{summary}）", "OK")
+        for q in questions:
+            if q.get("conditional"):
+                reason = q.get("branch_reason") or "条件分支未确定"
+                self._log(f"Q{q['q']} {reason}，请核对后重新探测", "WARN")
+        if sess.pending_config:
+            self._log(f"待确认的配置题号 {sess.pending_config}，当前不能启动", "WARN")
         self._log("请在表格中调整权重后点击「开始运行」", "INFO")
 
 
@@ -548,7 +571,22 @@ class WebService:
             self._log(f"读全库统计失败: {type(e).__name__}: {e}", "FAIL")
             return {}
 
-    def history_answers(self, run_id: int) -> list[dict]:
+    def review_replay(self, run_id: int, attempt: int, source_row: int, decision: str) -> None:
+        if self.session.running or self._start_lock.locked():
+            raise ValidationError("请先等待当前批次停止")
+        db = self.get_db()
+        if db is None:
+            raise ValidationError("历史库未打开")
+        try:
+            db.review_replay(run_id, attempt, source_row, decision)
+        except ValueError as e:
+            raise ValidationError(str(e)) from e
+
+    def history_summary(self, run_id: int) -> dict:
+        db = self.get_db()
+        return db.attempt_summary(run_id) if db and hasattr(db, "attempt_summary") else {}
+
+    def history_answers(self, run_id: int, success_only: bool = False) -> list[dict]:
         db = self.get_db()
         if db is None:
             return []
@@ -556,12 +594,14 @@ class WebService:
             # v4.2：显式放大 limit —— query_answers 默认 5000 行静默截断，
             # 大批次（100 份 × 60 题）的明细页/导出会缺行且无提示
             return [dict(a) for a in
-                    db.query_answers(int(run_id), limit=_ANSWER_SCAN_LIMIT)]
+                    db.query_answers(int(run_id), limit=_ANSWER_SCAN_LIMIT,
+                                     **({"success_only": True} if success_only else {}))]
         except Exception as e:
             self._log(f"读第 {run_id} 批明细失败: {type(e).__name__}: {e}", "FAIL")
             return []
 
-    def history_export(self, kind: str) -> tuple[str, bytes]:
+    def history_export(self, kind: str, *, run_id: int | None = None,
+                       success_only: bool = False) -> tuple[str, bytes]:
         """``kind`` → ``(文件名, CSV 字节)``。格式与桌面版共用 ``src.history_export``。
 
         utf-8-sig（BOM）是"Excel 双击要认得出中文"那条针对文件的决定，桌面版这么做，
@@ -580,13 +620,15 @@ class WebService:
                 # 单条查询后"某一批明细读不动"这个失败模式不复存在：读不动就是整份
                 # 导出失败、走下面的统一报错 —— 那比静默缺行诚实。
                 by_run: dict[int, list[dict]] = {}
-                for a in db.export_answers():
+                answers = (db.export_answers(run_id=run_id, success_only=success_only)
+                           if run_id is not None or success_only else db.export_answers())
+                for a in answers:
                     by_run.setdefault(int(a["run_id"]), []).append(dict(a))
                 rows: list[dict] = []
                 for run in [dict(r) for r in db.export_runs()]:
                     rows.extend(by_run.pop(int(run["id"]), []))
             else:
-                rows = [dict(r) for r in db.export_runs()]
+                rows = [dict(r) for r in db.export_runs() if run_id is None or r["id"] == run_id]
         except Exception as e:
             self._log(f"导出历史记录失败: {type(e).__name__}: {e}", "FAIL")
             raise ValidationError(f"导出失败：{type(e).__name__}: {e}") from e
@@ -639,19 +681,84 @@ class WebService:
 
     # ------------------------------------------------------------ 权重表
 
+    def _resolve_preset(self, cfg: dict[int, dict]) -> tuple[dict, dict[int, str], dict, dict]:
+        """Always resolve against the original identity, never the edited row number."""
+        from src.anchoring import normalize_title, question_signature
+        from webui.weights import default_text_for
+
+        sess = self.session
+        known = {int(q["q"]): q for q in sess.questions}
+        bound: dict[int, dict] = {}
+        pending: dict[int, str] = {}
+        sources: dict[int, str] = {}
+        texts = {i: default_text_for(q) for i, q in known.items()}
+        for old, entry in cfg.items():
+            anchor = entry.get("anchor") or {}
+            candidates = [old] if old in known else []
+            if anchor:
+                title = normalize_title(anchor.get("title"))
+                candidates = [
+                    i for i, q in known.items()
+                    if title and title == normalize_title(q.get("title"))
+                ]
+            i = candidates[0] if len(candidates) == 1 else None
+            reason = ""
+            if not known:
+                reason = "尚未探测"
+            elif not candidates:
+                reason = "已加载题目中未找到，请检查分页或题干"
+            elif i is None or i in bound:
+                reason = "题干重复或同一题被多条配置引用"
+            elif (anchor.get("signature") and anchor["signature"] != question_signature(known[i])
+                  or not compatible_entry(known[i], entry)):
+                reason = "题型、规模或选项顺序变化"
+            elif known[i].get("conditional"):
+                reason = known[i].get("branch_reason") or "条件分支待确认"
+            if reason or i is None:
+                pending[old] = reason
+                if old not in known:
+                    texts[old] = format_weights_for_entry(entry)
+                continue
+            bound[i] = copy.deepcopy(entry)
+            sources[i] = f"预设 Q{old}" if anchor else "预设（仅按题号）"
+            texts[i] = format_weights_for_entry(entry)
+        return bound, pending, sources, texts
+
+    def _bind_preset(self, cfg: dict[int, dict]) -> int:
+        sess = self.session
+        bound, pending, sources, texts = self._resolve_preset(cfg)
+        self._bound = bound
+        sess.pending_config = list(pending)
+        sess.pending_reasons = pending
+        sess.sources = sources
+        sess.weight_texts.clear()
+        sess.set_weight_texts(texts)
+        return len(bound)
+
     def build_weight_config(self) -> dict:
-        cfg, warnings = parse_weight_texts(self.session.questions,
-                                           self.session.weight_texts)
-        for w in warnings:
-            self._log(w, "WARN")
-        # v4.2 全面审查 P1-4：表格文本 → cfg 的往返只保得住第 4 列表达得了的
-        # 字段。导入进来的高级字段（count_options / count_weights / pick_* /
-        # dimension / reverse …）从这里合并回去 —— 否则"导入成功"的提示是真的，
-        # 启动用的配置却是残缺的，「固定选几个」「指定排序」全部静默丢失。
-        if self._imported_struct:
-            known = {int(q["q"]) for q in self.session.questions if "q" in q}
-            cfg = _merge_imported_advanced(self._imported_struct, cfg, known)
-        return cfg
+        sess = self.session
+        if not sess.questions:
+            return copy.deepcopy(self._imported_struct or {})
+        if sess.pending_config:
+            raise ValidationError("预设未唯一匹配或结构变化，请核对后重新导入，或清除预设。"
+                                  + " ".join(f"Q{i} {msg}" for i, msg in sess.pending_reasons.items()))
+        unchanged = {i: v for i, v in self._bound.items()
+                     if sess.weight_texts.get(i) == format_weights_for_entry(v)}
+        questions = [q for q in sess.questions if q["q"] not in unchanged]
+        parsed, warnings = parse_weight_texts(questions, sess.weight_texts)
+        if warnings:
+            for warning in warnings:
+                self._log(warning, "WARN")
+            raise ValidationError("请修正权重输入。" + " ".join(warnings[:3]))
+        merged = _merge_imported_advanced(self._bound, parsed, {q["q"] for q in questions})
+        for q in sess.questions:
+            entry = merged.get(q["q"])
+            if entry is not None and q.get("choice_labels"):
+                entry["choice_labels"] = q["choice_labels"]
+        errors = self._validate_wc(merged) if self._validate_wc else []
+        if errors:
+            raise ValidationError("配置无效。" + " ".join(errors[:3]))
+        return merged
 
     # ------------------------------------------------------------ 运行循环
 
@@ -686,17 +793,23 @@ class WebService:
             raise ValidationError("请先填写问卷 URL")
         total = self.session.count
 
-        if self.session.questions:
-            cfg = self.build_weight_config()
-            apply_weight_config(cfg, replace=True)
-            self._log(f"已加载 {len(cfg_module.WEIGHT_CONFIG)} 道题的自定义权重",
-                      "INFO")
-        else:
-            apply_weight_config({}, replace=True)
-            self._log("未配置权重表格，所有题目使用等权重随机", "WARN")
+        if self.session.is_busy("detect"):
+            raise ValidationError("题目探测中，请稍后再试")
+        cfg = self.build_weight_config() if self.session.questions else {}
+        from webui.weights import default_text_for
+        unresolved = [q["q"] for q in self.session.questions if q.get("conditional")
+                      and (q["q"] in self._bound or
+                           self.session.weight_texts.get(q["q"], "") != default_text_for(q))]
+        if unresolved:
+            raise ValidationError(f"条件题 {unresolved} 待确认，请核对分支后重新探测")
+        if self._imported_struct and not self.session.questions:
+            raise ValidationError("已载入预设，待匹配。请先探测题目，确认配置后再启动")
+        if not cfg:
+            self._log("未配置权重表格，普通单选使用等权重随机，其余按题型默认规则", "WARN")
 
         state = RunState(
-            attempts_cap=total,
+            mode="quota" if self.session.quota else "attempts",
+            attempts_cap=attempt_budget(total, self.session.quota, self.session.max_attempts),
             total_target=total,
             resume_start_idx=1,
             browser=self.session.browser,
@@ -705,12 +818,15 @@ class WebService:
             no_record_text=self.session.no_record_text,
             manual_submit=self.session.manual_submit,
             weight_config_snapshot=RunState.snapshot_weight_config(
-                dict(cfg_module.WEIGHT_CONFIG)),
+                cfg),
         )
         db = self.get_db()
-        if db is not None:
-            self._apply_resumable_run(state, url, db)
+        if db is None and self.session.availability.history and self._history_db_cls is not None:
+            raise ValidationError("历史库无法打开，不能核对上次进度，启动已取消")
+        if db is not None and not self._apply_resumable_run(state, url, db):
+            return
 
+        apply_weight_config(state.weight_config_snapshot or {}, replace=True)
         self._state = state
         self.session.start_run(state.total_target)
         self._sync_progress()
@@ -727,7 +843,7 @@ class WebService:
                       "（超时没人点 = 这一份没交出去，计失败）", "WARN")
         # v4.2 配额调度：启动一刻冻结开关（RunState 建好之后 worker 不再读界面状态），
         # 隐含 target-success —— -n 就是目标成功份数，failed/UNKNOWN 不占配额。
-        quota_mode = bool(self.session.quota)
+        quota_mode = state.mode == "quota"
         if quota_mode:
             self._log("配额调度 : 单选/下拉恰好按配置比例兑现到成功份数上 —— "
                       f"-n {state.total_target} 即目标成功份数，失败/未知不占配额"
@@ -812,6 +928,11 @@ class WebService:
             return
         current = (max(1, state.resume_start_idx) if state.current_attempt <= 0
                    else state.displayed_round)
+        self.session.attempt_count = state.success_count + state.fail_count
+        self.session.attempt_limit = state.resume_start_idx - 1 + state.attempts_cap
+        self.session.unknown_count = state.unknown_count
+        if state.mode == "quota":
+            current = state.success_count
         self.session.update_progress(success=state.success_count,
                                      fail=state.fail_count,
                                      current_round=current,
@@ -855,72 +976,88 @@ class WebService:
             self.session.set_weight_texts(texts)
         return len(texts)
 
-    def _apply_resumable_run(self, state: RunState, url: str, db: Any) -> None:
-        """问一次"要不要接着上次中断的批次继续"，结论就地写进 state。
-
-        确认走 ``self._confirm``：步骤 6 会把它换成 SSE 反向通道。现在没注册宿主时
-        ``src.dialogs`` 的确定性默认值是 False，也就是"从第 1 份重新开始" ——
-        宁可不续传，也不能重复提交。
-        """
+    def _apply_resumable_run(self, state: RunState, url: str, db: Any) -> bool:
+        """Do not touch the draft before the user explicitly selects resume."""
         try:
             prev = db.find_resumable_run(url[:500])
             if prev is None:
-                return
-            # v4.1：续传进度按逐份成败表算（history.resume_progress 单一真相），
-            # 硬崩后 runs.success_count 停在 0 的老洞由此关闭。
-            done, fail = db.resume_progress(int(prev["id"]))
+                return True
+            rid = int(prev["id"])
+            done, fail = db.resume_progress(rid)
             planned = int(prev["total_submissions"])
-            if not 0 < done < planned:
-                return
+            limits = db.run_limits(rid) if hasattr(db, "run_limits") else {}
+            replay = db.replay_progress(rid) if hasattr(db, "replay_progress") else {}
+            if not replay and (not done and not fail or done >= planned):
+                return True
+            statuses = db.submission_statuses(rid) if hasattr(db, "submission_statuses") else {}
+            unknown = list(statuses.values()).count("unknown")
+            mode = limits.get("mode", state.mode)
+            remaining = attempt_budget(planned, mode != "attempts", limits.get("max_attempts"),
+                                       done, fail)
+            problem = ""
             try:
                 restored = type(db).deserialize_weight_config(prev)
+                if (dict(prev).get("weight_config_json") not in (None, "", "{}") and not restored
+                        or self._validate_wc and self._validate_wc(restored)):
+                    problem = "历史配置无效"
             except Exception:
                 restored = {}
-            if restored:
-                apply_weight_config(restored, replace=True)
-                state.weight_config_snapshot = RunState.snapshot_weight_config(
-                    restored)
-                self._log(f"[续传] 已自动恢复上次权重配置：{len(restored)} 道题",
-                          "OK")
-                self.restore_table_from_config(restored)
-            msg = (f"检测到上次未完成的批次：\n\n"
-                   f"  Run #{prev['id']} · 状态 = {prev['status']}\n"
-                   f"  已成功 {done} / {planned} 份"
-                   f"（另有 {fail} 次失败尝试）\n"
-                   f"  开始时间 {str(prev['started_at'])[:19]}\n\n")
-            if state.weight_config_snapshot:
-                msg += ("✅ 上次权重已自动恢复到表格，\n"
-                        "    可在配置区检查 / 修改后再启动。\n\n")
-            msg += (f"是否从第 {done + fail + 1} 次尝试继续？"
-                    "（取消则从第 1 份重新开始，但权重恢复仍生效）")
-            if self._confirm("断点续传", msg):
-                # 口径与 cli.run_batch 的 --resume 分支一致（v4.1 修正）：
-                # - 起点必须跳过全部已消费的尝试（成功 + 失败/unknown），
-                #   否则新份的 submission_index 撞上旧失败轮，
-                #   record_answer 的 INSERT OR REPLACE 会覆盖旧明细；
-                # - attempts_cap 必须减去 done+fail（此前只减 done，恢复后
-                #   会多跑 fail 份，与 cli.py 审查 P3-4 修过的同一个 bug）；
-                # - fail_count 必须恢复，否则收尾 finish_run 会把上批失败数清零。
-                state.resume_start_idx = done + fail + 1
-                state.run_id = int(prev["id"])
-                state.success_count = done      # 历史成功已计入，只用于进度显示
-                state.fail_count = fail
-                state.total_target = planned
-                state.attempts_cap = max(0, planned - (done + fail))
-                self._log(f"[续传] 恢复 Run #{state.run_id}：从第 "
-                          f"{state.resume_start_idx} 次尝试继续（共 {planned} 份，"
-                          f"剩余 {state.attempts_cap} 次尝试）", "OK")
+                problem = "历史配置损坏"
+            anchored = any(item.get("anchor") for item in restored.values())
+            if not problem and anchored:
+                bound, pending, _, _ = self._resolve_preset(restored)
+                if pending or any(q.get("conditional") and q["q"] in bound
+                                  for q in self.session.questions):
+                    problem = "历史配置尚未唯一匹配，请核对题目"
+            if replay or mode not in ("quota", "attempts"):
+                problem = "该批次需要从命令行核对并恢复"
+            if statuses and set(statuses) != set(range(1, done + fail + 1)):
+                problem = "尝试编号不连续"
+            if not remaining:
+                problem = "次数已耗尽或目标已达成"
+            current = state.weight_config_snapshot or {}
+            changed = sorted(i for i in set(restored) | set(current)
+                             if restored.get(i) != current.get(i))
+            differences = ("配置差异题号 " + str(changed) if changed else "配置相同")
+            origin = "原批次" if limits else "旧库缺少上限，按当前规则估算"
+            msg = (f"Run #{rid} · 已成功 {done} / {planned} 份，失败 {fail - unknown}，"
+                   f"未知 {unknown}。{origin}，剩余 {remaining} 次。\\n"
+                   f"续传使用原配置（{len(restored)} 题），新建使用当前设置。{differences}。\\n"
+                   + (f"不可续传，{problem}。" if problem
+                      else f"是否从第 {done + fail + 1} 次尝试继续？"))
+            draft = (self.session.form_values(), dict(self.session.weight_texts), self.session.url_revision)
+            decision = self._confirm("断点续传", msg)
+            if draft != (self.session.form_values(), self.session.weight_texts, self.session.url_revision):
+                self._log("等待确认期间设置已更改，请重新核对后启动", "WARN")
+                return False
+            if decision == "new":
+                return True
+            if decision is not True or problem:
+                self._log(f"已取消启动。{problem}", "WARN")
+                return False
+            state.mode = mode
+            state.attempts_cap = remaining
+            state.resume_start_idx = done + fail + 1
+            state.run_id = rid
+            state.success_count = done
+            state.fail_count = fail
+            state.unknown_count = unknown
+            state.total_target = planned
+            state.manual_submit = state.manual_submit or bool(limits.get("manual"))
+            self._imported_struct = copy.deepcopy(restored)
+            if anchored:
+                self._bind_preset(restored)
             else:
-                self._log("[续传] 已忽略上次中断批次，从第 1 份重新开始"
-                          "（权重恢复仍生效）", "INFO")
+                self.session.weight_texts.clear()
+                self.session.sources = {i: "历史（仅按题号）" for i in restored}
+                self._bound = copy.deepcopy(restored)
+                self.restore_table_from_config(restored)
+            state.weight_config_snapshot = RunState.snapshot_weight_config(self._bound)
+            self._log(f"[续传] 恢复 Run #{rid}，剩余 {remaining} 次尝试", "OK")
+            return True
         except Exception as e:
-            self._log(f"[续传] 检查可恢复批次失败（不影响运行）: "
-                      f"{type(e).__name__}: {e}", "WARN")
-
-
-#: 第 4 列文本的键归属已按题型细分（见 :func:`_text_owned_keys_for`）——
-#: 排序题的文本只表达 order、矩阵只表达 row_weights，"解析缺席 = 用户清空"
-#: 的推断必须限制在该题型真正表达得了的键上。
+            self._log(f"检查可恢复批次失败，启动已取消。{e}", "WARN")
+            return False
 
 
 def _text_owned_keys_for(ptype: Any) -> tuple[str, ...]:
@@ -998,7 +1135,8 @@ def format_weights_for_entry(qcfg: dict) -> str:
     weights = qcfg.get("weights")
     if weights:
         return ",".join(
-            f"{w:.4f}" if isinstance(w, (int, float)) else str(w) for w in weights
+            f"{w:.4f}" if isinstance(w, (int, float)) and float(f"{w:.4f}") == w else str(w)
+            for w in weights
         )
     options = qcfg.get("options")
     if options:

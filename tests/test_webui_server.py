@@ -526,7 +526,7 @@ def test_the_export_download_keeps_its_filename_header(server):
     # HTTP 头只允许 latin-1，中文名走 RFC 6266 的 filename*；ASCII 那份是回退
     assert "filename=\"____.json\"" in header
     assert "filename*=UTF-8" in header
-    assert json.loads(body.decode("utf-8"))["questions"]
+    assert json.loads(body.decode("utf-8"))["config"]
 
 
 def test_an_idle_client_still_gets_a_heartbeat_frame(server):

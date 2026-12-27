@@ -29,6 +29,7 @@ JS 识别逻辑简述 ::
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from .interactions._scripts import option_blank_helper_script
@@ -155,6 +156,9 @@ function detectSingleMulti(map, slot) {
         var v = parseInt(el.value);
         if (!isNaN(v) && s.choices.indexOf(v) === -1) {
             s.choices.push(v);
+            var label = el.labels && el.labels[0];
+            if (!s.choice_labels) s.choice_labels = {};
+            s.choice_labels[v] = (label && label.textContent || String(v)).trim();
             // 这一项自带填空框（"其他____"）。勾了它却不写文本，平台会按
             // "该项内容未填写"拦下整题 —— 在本工具侧的样子是提交返回
             // unknown，完全看不出是这一格空着。
@@ -188,6 +192,8 @@ function detectDropdown(map, slot) {
             if (val === '' || val === null || val === undefined) return;  // 跳过"请选择"空项
             var num = parseInt(val);
             choices.push(isNaN(num) ? val : num);
+            if (!s.choice_labels) s.choice_labels = {};
+            s.choice_labels[isNaN(num) ? val : num] = (opt.textContent || val).trim();
         });
         if (choices.length > 0) s.choices = choices;
     });
@@ -640,7 +646,6 @@ function detectTitles(map, slot) {
                   + ' [class*="topichtml"]';
     Object.keys(map).forEach(function(q) {
         var s = map[q];
-        if (s.title) return;
         var host = document.getElementById('divquestion' + q)
                 || document.getElementById('div_question_' + q);
         if (!host) {
@@ -651,6 +656,22 @@ function detectTitles(map, slot) {
             );
         }
         if (!host) return;
+        // Hidden question containers are different from hidden page wrappers.
+        var box = host.closest('[topic], [data-topic], .div_question, .field[type]') || host.parentElement;
+        for (var parent = box; parent && parent !== document.body; parent = parent.parentElement) {
+            var page = parent.matches('.page,.paging,.pDiv,.question-page,.ui-page,[data-page]');
+            var condition = parent.hasAttribute('data-conditional') ||
+                (parent.getAttribute('relation') || '').trim() ||
+                (parent.getAttribute('data-relation') || '').trim();
+            var hidden = !page && (parent.hidden || parent.getAttribute('aria-hidden') === 'true' ||
+                getComputedStyle(parent).display === 'none');
+            if (condition || hidden) {
+                s.conditional = true;
+                s.branch_reason = hidden ? '题目或分组当前隐藏' : '存在条件分支';
+                break;
+            }
+        }
+        if (s.title) return;
         // 从命中的控件**往上爬**，逐层找题面：closest('.field') 只会停在
         // 控件包装层，而题面是它的兄弟节点（真页面与 mock 都是这个结构）。
         var text = '';
@@ -731,11 +752,15 @@ Object.keys(map).forEach(function(q) {
         // 题型改判后这些"哪一项要填空"的结论不再适用于本体的定位方式。
         delete it.blank_options;
     }
+    if (!it.choices) delete it.choice_labels;
     if (it.choices && typeof it.choices.sort === 'function') {
         it.choices.sort(function(a, b) {
             if (typeof a === 'number' && typeof b === 'number') return a - b;
             return String(a).localeCompare(String(b));
         });
+        if (it.choice_labels) {
+            it.choice_labels = it.choices.map(function(v){ return it.choice_labels[v] || String(v); });
+        }
     }
 });
 Object.keys(map)
@@ -784,11 +809,11 @@ _DETECTION_PASSES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _compose_detect_script() -> str:
+def _compose_detect_script(*, all_pages: bool = False) -> str:
     """拼出 detect_questions 的整段注入脚本（前导工具 + 各识别段 + 后处理 + 执行入口）。"""
     return (
         _OPTION_BLANK_JS
-        + _PAGE_HIDDEN_JS
+        + ("function pageHidden(el) { return false; }\n" if all_pages else _PAGE_HIDDEN_JS)
         + _FIELD_GUESS_JS
         + "".join(js for _name, js in _DETECTION_PASSES)
         + _POSTPROCESS_JS
@@ -864,6 +889,35 @@ def detect_questions(driver: Any) -> list[dict]:
     """
     raw = driver.execute_script(_compose_detect_script())
     return json.loads(raw)
+
+
+def inspect_static_questions(driver: Any) -> list[dict]:
+    """Read the currently loaded structure, without navigating or editing the form."""
+    return json.loads(driver.execute_script(_compose_detect_script(all_pages=True)))
+
+
+def inspect_loaded_questions(driver: Any, *, samples: int = 4, interval: float = 0.12) -> list[dict]:
+    """Observe a short DOM settling window. Do not navigate or select branch answers."""
+    seen: dict[int, dict] = {}
+    changed: set[int] = set()
+    prior: dict[int, dict] | None = None
+    current: dict[int, dict] = {}
+    for index in range(max(2, samples)):
+        if index:
+            time.sleep(interval)
+        items = inspect_static_questions(driver)
+        current = {int(q["q"]): q for q in items}
+        if len(current) != len(items):
+            raise ValueError("题号重复，无法确认页面结构")
+        if prior is not None:
+            changed.update(set(prior) - set(current))
+            changed.update(i for i in current.keys() & prior.keys() if current[i] != prior[i])
+        seen.update(current)
+        prior = current
+    for i in changed:
+        seen[i] = dict(seen[i], conditional=True, branch_pending=True,
+                       branch_reason="探测时题目消失或结构变化")
+    return [seen[i] for i in sorted(seen)]
 
 
 def detect_platform_questions(

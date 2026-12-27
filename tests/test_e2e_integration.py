@@ -1452,3 +1452,63 @@ def test_relocate_count_mismatch_bails_instead_of_guessing(driver):
     assert driver.execute_script(
         "return !!document.querySelector('input[name=\"q1radio\"]:checked');"
     ) is False, "放弃时不得点任何选项"
+
+
+def test_static_page_inspection_does_not_navigate(driver):
+    from src.detection import detect_questions, inspect_static_questions
+    driver.get(MP_FIXTURE_HTML.as_uri())
+    assert [q["q"] for q in detect_questions(driver)] == [1, 2]
+    all_loaded = inspect_static_questions(driver)
+    assert [q["q"] for q in all_loaded] == [1, 2, 3]
+    assert all_loaded[0]["choice_labels"] == ["男", "女", "其他"]
+    assert [q["q"] for q in detect_questions(driver)] == [1, 2]
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_manual_click_snapshot_keeps_only_allowed_fields(driver, tmp_path, private):
+    from src.history import SubmissionHistory
+    from src.pipeline_stages.manual_submit import wait_for_manual_submit
+    from src.utils import ManualHoldLock
+
+    with SubmissionHistory(str(tmp_path / "manual.db")) as db:
+        rid = db.start_run("local", 1, "edge", False)
+        db.save_limits(rid, "attempts", 1, True)
+        db.record_answer(rid, 1, 1, "single", [1])
+        db.record_answer(rid, 1, 5, "text", None, None if private else "initial")
+        driver.execute_script("""
+            var timer = setInterval(function () {
+                if (!window.__wjxEndManualWatch) return;
+                clearInterval(timer);
+                document.querySelector('#q1_2').checked = true;
+                document.querySelector('#q5').value = 'local-change';
+                document.querySelector('#submit_button').click();
+                document.querySelector('#q5').value = 'after-click';
+            }, 50);
+        """)
+        verdict = wait_for_manual_submit(driver, ManualHoldLock(), timeout=6, history_db=db,
+                                         run_id=rid, submission_index=1, no_record_text=private)
+        assert verdict == "success"
+        a, b = db.export_answers()
+        assert a["answer_source"] == "manual_observed"
+        assert a["options_selected"] == "[2]"
+        assert b["text_answer"] == (None if private else "local-change")
+        assert b["answer_source"] == ("manual_unverified" if private else "manual_observed")
+        assert driver.execute_script("return !window.__wjxEndManualWatch")
+        assert db._conn.execute("SELECT options_selected FROM answers WHERE question_number=1"
+                                ).fetchone()[0] == "[1]"
+
+
+def test_dynamic_branch_is_distinct_from_hidden_page(driver):
+    from src.detection import inspect_loaded_questions
+
+    driver.get(MP_FIXTURE_HTML.as_uri())
+    driver.execute_script("""
+        document.querySelector('#div2').setAttribute('data-conditional', 'true');
+        document.querySelector('#div1').parentElement.insertAdjacentHTML('beforeend',
+            '<section style="display:none"><div class="div_question"><input name="q4" type="radio" value="1"></div></section>');
+    """)
+    result = {q["q"]: q for q in inspect_loaded_questions(driver)}
+    assert result[2]["branch_reason"] == "存在条件分支"
+    assert result[4]["branch_reason"] == "题目或分组当前隐藏"
+    assert not result[3].get("conditional")
+    assert driver.execute_script("return document.querySelector('#page2').style.display") == "none"
