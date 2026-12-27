@@ -241,6 +241,32 @@ class TestSubmissionHistory(unittest.TestCase):
     # ==================================================================
     #  V2 新增：断点续传相关接口
     # ==================================================================
+    def test_v7_receipts_and_csv(self) -> None:
+        import csv
+        import io
+        from unittest.mock import patch
+        from src.history_export import answers_csv
+        from src.pipeline_stages import question_stage
+
+        rid = self.db.start_run("local", 1, "chrome", False)
+        self.db.record_answer(rid, 1, 1, "single", [1])
+        self.db._conn.executescript("ALTER TABLE answers DROP COLUMN write_status; PRAGMA user_version=7;")
+        self.db.close()
+        self.db = self.Cls(self._tmppath)
+        with patch.object(question_stage, "js_click_question_options", side_effect=[False, True]):
+            for i in (2, 3):
+                ok = question_stage._answer_one_question(
+                    None, {"q": i, "type": "single", "choices": [1]},
+                    history_db=self.db, run_id=rid, submission_index=1)
+                self.assertEqual(ok, i == 3)
+        rows = [dict(a) for a in self.db.query_answers(rid)]
+        exported = csv.DictReader(io.StringIO(answers_csv(rows)))
+        self.assertEqual([a["write_status"] for a in exported],
+                         ["unrecorded", "unconfirmed", "confirmed"])
+        self.assertTrue(all(a["final_status"] == "unrecorded" for a in rows))
+        self.db.record_answer(rid, 1, 2, "single", [1], write_ok=True)
+        self.assertEqual([r["write_status"] for r in self.db.query_answers(rid, 2)], ["confirmed"])
+
     def test_mark_interrupted_sets_status(self) -> None:
         """mark_interrupted 应把 status 写成 'interrupted'，区别于 finished/failed。"""
         rid = self.db.start_run("https://wjx.example/x", 10, "edge", False)
@@ -532,7 +558,7 @@ class TestSubmissionHistory(unittest.TestCase):
         self.assertEqual(len(rows), 1, "dedup 后应只剩 1 条（max id）")
         self.assertEqual(
             int(db2._conn.execute("PRAGMA user_version").fetchone()[0]),
-            7,  # replay_reviews
+            8,  # answers.write_status
             "迁移跑完必须把版本号写回去，否则下次打开又要全表扫一遍",
         )
         import json as _json2
@@ -603,7 +629,7 @@ class TestSubmissionHistory(unittest.TestCase):
         self.db.close()
         conn = _sqlite3.connect(self._tmppath)
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        self.assertEqual(version, 7, "新建库应当已落在当前版本")  # v4.2 P1-7 心跳迁移
+        self.assertEqual(version, 8, "新建库应当已落在当前版本")  # v4.2 P1-7 心跳迁移
         # 若把 dedup 挂回构造路径，下面这次打开会执行全表 DELETE；
         # 用触发器把它的执行次数记录下来。
         conn.execute("DROP TABLE IF EXISTS _dedup_probe")

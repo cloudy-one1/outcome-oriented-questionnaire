@@ -109,7 +109,7 @@ class FakeDriver:
         if self._script_error is not None and "document.body != null" in script:
             raise self._script_error
         if script.lstrip().startswith("var nodes ="):
-            return '{"pages": 0, "shown": 0, "lastVisible": false}'
+            return '{"pages": 0, "shown": 0, "lastVisible": false, "hasNext": false}'
         # Step 1 的 body 存在性探测用 WebDriverWait(3s) 轮询：返回假值会白等 3 秒，
         # 这里恒真让它一次通过（其余脚本探测都被 stages() 桩掉了）
         return True
@@ -496,7 +496,7 @@ def test_run_one_submission_never_retries_a_successful_core() -> None:
         driver, SURVEY_URL, lock,
         history_db=None, run_id=None, submission_index=None, no_record_text=False,
         stop_check=None, rescue_gaps=False, manual_submit=False,
-        fallback_locate=False,
+        fallback_locate=False, page_log=print,
     )
 
 
@@ -780,6 +780,54 @@ def test_undetected_required_question_blocks_the_submit_click() -> None:
                 detect_platform_questions=_REQUIRED_TWO) as st:
         assert _core(FakeDriver(), ManualHoldLock()) == SUBMIT_FAILED
     st.find_and_click_submit.assert_not_called()
+
+
+def test_page_conflict_stops_batch_before_writing_or_submitting() -> None:
+    from src import cli
+    from src.history import SubmissionHistory
+
+    class AmbiguousPage(FakeDriver):
+        def execute_script(self, script, *args, **kwargs):
+            if script.lstrip().startswith("var nodes ="):
+                return '{"pages": 0, "shown": 0, "lastVisible": false, "hasNext": true}'
+            return super().execute_script(script, *args, **kwargs)
+
+        def quit(self):
+            pass
+
+    logs: list[str] = []
+    with SubmissionHistory(":memory:") as db, stages() as st, mock.patch(
+        "src.browser.create_driver", return_value=AmbiguousPage()
+    ):
+        assert cli.run_batch(SURVEY_URL, 3, history_db=db, log=logs.append) == (0, 0)
+        row = db.query_runs()[0]
+        assert row["status"] == "interrupted"
+        assert "下一页" in row["error_message"]
+        assert not db.query_answers()
+        assert any("[分页]" in line and "下一页" in line for line in logs)
+        st._robust_driver_get.assert_called_once()
+        st._answer_one_question.assert_not_called()
+        st.find_and_click_submit.assert_not_called()
+
+
+def test_timeout_stops_and_reports_question_numbers() -> None:
+    logs: list[str] = []
+    with stages(detect_questions=_questions(2, 5), _answer_one_question=False,
+                advance_to_next_page=("failed", "题号没变化")) as st:
+        with pytest.raises(SubmissionAborted, match="第 1 页.*题号没变化"):
+            _core(FakeDriver(), ManualHoldLock(), page_log=logs.append)
+        assert any("探测题号 [2, 5]" in line and "填写未确认 [2, 5]" in line for line in logs)
+        st.find_and_click_submit.assert_not_called()
+
+
+def test_changed_page_before_submit_stops_without_retry() -> None:
+    check = mock.Mock(side_effect=[None, pipeline.PageProbeError("尚未到达末页")])
+    with stages(check_page=check) as st:
+        with pytest.raises(SubmissionAborted, match="尚未到达末页"):
+            pipeline.run_one_submission(FakeDriver(), SURVEY_URL, ManualHoldLock())
+        assert check.call_args.kwargs["before_submit"]
+        st._robust_driver_get.assert_called_once()
+        st.find_and_click_submit.assert_not_called()
 
 
 def test_gap_only_counts_questions_we_never_saw() -> None:

@@ -892,6 +892,28 @@ def test_submit_does_not_reclick_when_page_is_busy(driver):
     )
 
 
+@pytest.mark.parametrize("control", [
+    '<button id="ctlNext"><span>下 一 页</span></button>',
+    '<input type="button" disabled value="下一页">',
+    '<div role="button" aria-label="下一页">→</div>',
+])
+def test_ambiguous_next_page_never_clicks(driver, control):
+    from src.pipeline_stages.page_nav import advance_to_next_page, check_page, PageProbeError
+
+    driver.execute_script("""
+        document.body.innerHTML = '<input type="checkbox"><div>' + arguments[0] + '</div>';
+        window.clicks = 0;
+        document.body.onclick = () => ++window.clicks;
+    """, control)
+    with pytest.raises(PageProbeError, match="下一页"):
+        check_page(driver)
+    verdict, detail = advance_to_next_page(driver, {1})
+    assert verdict == "failed" and "下一页" in detail
+    assert driver.execute_script("return window.clicks") == 0
+    driver.execute_script("document.body.lastElementChild.firstElementChild.style.display='none'")
+    check_page(driver, before_submit=True)
+
+
 def test_multipage_survey_answers_both_pages_then_submits_once(driver, history_db):
     """v3.0 分页问卷：两页都要答完，且**只在最后一页**点提交。
 

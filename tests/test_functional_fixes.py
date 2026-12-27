@@ -180,7 +180,7 @@ def test_schema_upgrade_reopen_and_cascade(tmp_path):
         db._conn.executescript("DROP TABLE replay_attempts; DROP TABLE replay_progress;"
                                "DROP TABLE run_limits; PRAGMA user_version=4;")
     with SubmissionHistory(path) as db:
-        assert db._conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db._conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert db.export_answers()[0]["final_status"] == "unrecorded"
         db.save_limits(rid, "attempts", 1, True)
         db.start_replay(rid, "example")
@@ -456,7 +456,7 @@ def test_v6_review_migration_and_transaction_rollback(tmp_path):
         db._conn.executescript("DROP TABLE replay_reviews; DROP TABLE manual_answers;"
                                "PRAGMA user_version=6;")
     with SubmissionHistory(path) as db:
-        assert db._conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db._conn.execute("PRAGMA user_version").fetchone()[0] == 8
         db._conn.execute("""CREATE TRIGGER simulate_failure BEFORE UPDATE ON runs
                             BEGIN SELECT RAISE(ABORT, 'rollback'); END""")
         with pytest.raises(sqlite3.IntegrityError):

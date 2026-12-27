@@ -219,6 +219,7 @@ class RunState:
     weight_config_snapshot: Any = None        # 启动时 WEIGHT_CONFIG 快照（dict|None）
     stop_flag: bool = False                   # GUI 用户点击"停止"的标志位
     survey_url: str = ""                      # 问卷 URL（续传 find_resumable_run 已用）
+    interrupt_reason: Optional[str] = None
     crash_message: Optional[str] = None       # 未捕获异常说明（非空 = 批次崩溃 → history 记 failed）
     no_record_text: bool = False              # 隐私保护：填空题答案不写入 SQLite（CLI 同名参数）
     manual_submit: bool = False               # 人工提交：答完停在提交按钮前由人自己点
@@ -271,8 +272,9 @@ class RunState:
         self.unknown_count += 1
         self.fail_count += 1
 
-    def mark_interrupted(self) -> None:
-        """标记批次被用户中断(Ctrl+C / GUI 停止按钮)。"""
+    def mark_interrupted(self, reason: str | None = None) -> None:
+        """保留用户停止或保护性中断的原因。"""
+        self.interrupt_reason = reason
         self.is_interrupted = True
         self.stop_flag = True
 
@@ -338,7 +340,7 @@ class RunState:
         if self.crash_message:
             base = f"运行异常: {self.crash_message}"
         elif self.is_interrupted or self.stop_flag:
-            base = "Ctrl+C 用户中断"
+            base = self.interrupt_reason or "Ctrl+C 用户中断"
         elif not self.has_any_submission:
             base = "未执行任何提交即退出"
         else:

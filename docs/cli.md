@@ -135,7 +135,7 @@ python run_cli.py -u "https://www.wjx.cn/vm/xxxxx.aspx" -n 100 --quota --config 
 
 首次打开旧库会自动升级到 SQLite 结构版本 7，建议先做一致性备份。v5 保存模式、上限、人工确认标记和结束原因，v6 增加回放进度与源行对应关系，v7 增加人工核对记录和提交时页面读数。避免用旧版本续传新批次。
 
-Web 历史页可按批次查看、下载和仅筛选成功。答题明细 CSV 末尾增加 `final_status`（`success`、`failed`、`unknown`、`unrecorded`）和 `answer_source`（`recorded`、`manual_observed`、`manual_unverified`、`unverified`）。没有逐次结果的记录保留 `unrecorded`。人工核对前的记录及来源不明的旧记录均不能当作已核实的最终答案。没有逐题明细的尝试只计入逐次汇总。
+Web 历史页可按批次查看、下载和仅筛选成功。答题明细 CSV 末尾增加 `final_status`（`success`、`failed`、`unknown`、`unrecorded`）和 `answer_source`（`recorded`、`manual_observed`、`manual_unverified`、`unverified`）。最后一列 `write_status` 表示程序对单题的填写回执，`confirmed` 为操作返回成功，`unconfirmed` 为未确认，`unrecorded` 为未采集（包括升级前的历史）。该字段不证明平台已收卷。没有逐次结果的记录保留 `unrecorded`。人工核对前的记录及来源不明的旧记录均不能当作已核实的最终答案。没有逐题明细的尝试只计入逐次汇总。
 
 #### 核对结果未知的回放行
 

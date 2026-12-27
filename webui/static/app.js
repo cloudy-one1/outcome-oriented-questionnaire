@@ -586,6 +586,9 @@
       line.appendChild(cell("cell-n",
         (run.success_count || 0) + " / " + (run.fail_count || 0)));
       line.appendChild(cell("cell-url", run.survey_url || ""));
+      if (run.error_message && run.error_message.indexOf("[分页]") === 0) {
+        line.dataset.pageError = run.error_message;
+      }
       line.addEventListener("click", function () { selectRun(run.id, line); });
       body.appendChild(line);
     });
@@ -613,6 +616,9 @@
         $("attempt-summary").textContent = totals && Object.keys(results).length ?
           "成功 " + totals.success + " · 失败 " + totals.failed + " · 未知 " + totals.unknown +
           (summary.reason === "exhausted" ? " · 上限耗尽，目标未达成" : "") : "没有逐次记录，无法拆分";
+        if (row && row.dataset.pageError) {
+          $("attempt-summary").textContent += " · " + row.dataset.pageError;
+        }
         $("attempt-list").textContent = Object.keys(results).map(function (idx) {
           return "#" + idx + " " + outcomeNames[results[idx]];
         }).join("，");
@@ -650,6 +656,9 @@
       }
       line.appendChild(cell("cell-id", "Q" + a.question_number));
       line.appendChild(cell("cell-mono", a.question_type || ""));
+      var receipt = a.write_status === "confirmed" ? "已确认" :
+        a.write_status === "unconfirmed" ? "未确认" : "未记录";
+      line.appendChild(cell(a.write_status === "unconfirmed" ? "receipt-warn" : "cell-mono", receipt));
       line.appendChild(cell("cell-mono", a.options_selected || ""));
       line.appendChild(cell("cell-url", a.text_answer || ""));
       line.appendChild(cell("cell-n", (a.elapsed_ms || 0) + "ms"));

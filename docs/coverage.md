@@ -12,7 +12,7 @@
 | 范围 | 离线覆盖率 |
 |---|---|
 | 全部 | **91.7%** |
-| `src/` | 90.2%（5794 条语句剩 565 行） |
+| `src/` | 90.3%（5828 条语句剩 568 行） |
 | `webui/` | 96.9%（1625 条语句剩 51 行） |
 
 #### 已补齐的缺口（"补齐前"一列是登记时的实测）
@@ -21,7 +21,7 @@
 |---|---|---|---|
 | `src/logging_setup.py` | 0% | **100.0%**（剩 0 行） | `tests/test_logging_setup.py` |
 | `src/browser/driver_factory.py` | 9% | **98.5%**（剩 3 行） | `tests/test_driver_factory_offline.py` |
-| `src/pipeline.py` | 26% | **88.1%**（剩 31 行，v3.0 加了分页与弹窗诊断分支） | `tests/test_pipeline_core.py`、`tests/test_pipeline_waits.py` |
+| `src/pipeline.py` | 26% | **90.3%**（剩 26 行，v3.0 加了分页与弹窗诊断分支） | `tests/test_pipeline_core.py`、`tests/test_pipeline_waits.py` |
 | `src/verification.py` | 34% | **98.0%**（剩 2 行，非 Windows 降级桩本机不可达） | `tests/test_verification_flow.py` |
 | `src/browser/__init__.py` | 52.2% | **100.0%**（剩 0 行） | `tests/test_browser_facade_offline.py` |
 | `src/interactions/choices.py` | 58.8% | **100.0%**（剩 0 行） | `tests/test_choices_interaction.py` |

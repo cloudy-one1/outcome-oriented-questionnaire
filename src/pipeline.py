@@ -50,6 +50,7 @@ from . import reverse_fill
 # v3.2 信度控制：整批计划矩阵（--alpha-target），逐题按秩映射兑现
 from . import plan
 # V2.3 第 1 章第 3 条：下沉各阶段实现到 pipeline_stages 子包
+from .pipeline_stages.page_nav import PageProbeError, check_page
 from .pipeline_stages import (
     _answer_one_question,
     _check_verification_with_lock,
@@ -172,6 +173,7 @@ def _answer_current_page(
     ):
         return "failed", set(), 0, set()
 
+    check_page(driver)
     # Step 5 探测题目结构
     questions = detect_questions(driver)
     if not questions:
@@ -377,6 +379,7 @@ def _do_one_submission_core(
     rescue_gaps: bool = False,
     manual_submit: bool = False,
     fallback_locate: bool = False,
+    page_log: Callable[[str], None] = print,
 ) -> SubmitOutcome:
     """单次提交的真正实现（无外层重试，由调用者包 retry）。
 
@@ -464,37 +467,38 @@ def _do_one_submission_core(
     while True:
         page_index += 1
         if page_index > MAX_SURVEY_PAGES:
-            print(f"  [分页] 翻了 {MAX_SURVEY_PAGES} 页仍未到底 → 判失败，不提交"
-                  "（只交了前几页的问卷可能被服务端当成一份完整回收）")
-            driver.switch_to.default_content()
-            return SUBMIT_FAILED
+            raise SubmissionAborted(f"[分页] 已达 {MAX_SURVEY_PAGES} 页上限，未确认末页，不提交")
 
-        page_status, qnums, page_skipped, page_not_written = _answer_current_page(
-            driver, lock,
-            stop_check=stop_check,
-            history_db=history_db,
-            run_id=run_id,
-            submission_index=submission_index,
-            no_record_text=no_record_text,
-            fallback_locate=fallback_locate,
-        )
+        prefix = f"[分页] 第 {page_index} 页"
+        try:
+            page_status, qnums, page_skipped, page_not_written = _answer_current_page(
+                driver, lock,
+                stop_check=stop_check,
+                history_db=history_db,
+                run_id=run_id,
+                submission_index=submission_index,
+                no_record_text=no_record_text,
+                fallback_locate=fallback_locate,
+            )
+        except PageProbeError as exc:
+            raise SubmissionAborted(f"{prefix} · {exc}，填写前已停止") from exc
         skipped_total += page_skipped
         detected_total += len(qnums)
         detected_all |= qnums
         not_written_all |= page_not_written
+        page_log(f"{prefix} · 探测题号 {sorted(qnums)} · 跳过 {page_skipped} 题"
+                 f" · 填写未确认 {sorted(page_not_written)}")
         if page_status != "ok":
             driver.switch_to.default_content()
             return SUBMIT_FAILED
 
+        _abort_if_stopped(stop_check, "翻页前收到停止请求")
         verdict, detail = advance_to_next_page(driver, qnums)
-        if verdict == "advanced":
-            print(f"  [分页] {detail}")
-            continue
-        if verdict == "failed":
-            print(f"  [分页] {detail} → 判失败，不点提交")
-            driver.switch_to.default_content()
-            return SUBMIT_FAILED
-        break   # no_more —— 已在最后一页，可以提交了
+        if verdict not in ("advanced", "no_more"):
+            raise SubmissionAborted(f"{prefix} · {detail}，已停止批次，请核对页面")
+        page_log(f"{prefix} · {detail}")
+        if verdict == "no_more":
+            break
 
     if skipped_total > 0:
         print(f"  [续填] 跳过 {skipped_total} 道已填题，"
@@ -563,6 +567,10 @@ def _do_one_submission_core(
         issue = plan.check_loaded_structure(inspect_static_questions(driver))
         if issue:
             raise SubmissionAborted(issue)
+    try:
+        check_page(driver, before_submit=True)
+    except PageProbeError as exc:
+        raise SubmissionAborted(f"{prefix} · {exc}，提交前已停止") from exc
     if manual_submit:
         submit_result = wait_for_manual_submit(
             driver, lock, stop_check=stop_check, history_db=history_db, run_id=run_id,
@@ -652,6 +660,7 @@ def run_one_submission(
     rescue_gaps: bool = False,
     manual_submit: bool = False,
     fallback_locate: bool = False,
+    page_log: Callable[[str], None] = print,
 ) -> SubmitOutcome:
     """外层 retry + 清理 + 重抛异常（供 GUI / CLI 批处理循环调用）。
 
@@ -677,6 +686,7 @@ def run_one_submission(
             rescue_gaps=rescue_gaps,
             manual_submit=manual_submit,
             fallback_locate=fallback_locate,
+            page_log=page_log,
         )
     except Exception as e:
         # Ctrl+C/SystemExit 直接上抛（不做任何清理尝试以免吞）

@@ -143,7 +143,7 @@ WHERE id NOT IN (
 """
 
 # 目标 schema 版本（写入 SQLite 的 ``PRAGMA user_version``）
-_SCHEMA_VERSION: int = 7
+_SCHEMA_VERSION: int = 8
 
 
 def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -250,6 +250,14 @@ def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
         options_selected TEXT, text_answer TEXT)""")
 
 
+def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
+    # 旧记录只有尝试值，不能从整份提交结果推断单题写入是否得到回执。
+    if "write_status" not in {r[1] for r in conn.execute("PRAGMA table_info(answers)")}:
+        conn.execute("""ALTER TABLE answers ADD COLUMN write_status TEXT NOT NULL
+                        DEFAULT 'unrecorded' CHECK (write_status IN
+                        ('unrecorded', 'confirmed', 'unconfirmed'))""")
+
+
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     2: _migrate_v1_to_v2,
     3: _migrate_v2_to_v3,
@@ -257,6 +265,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     5: _migrate_v4_to_v5,
     6: _migrate_v5_to_v6,
     7: _migrate_v6_to_v7,
+    8: _migrate_v7_to_v8,
 }
 def _require_lastrowid(cur: sqlite3.Cursor, what: str) -> int:
     """取 INSERT 的自增主键；lastrowid 为 None 时给出可定位的报错。
@@ -509,6 +518,8 @@ class SubmissionHistory:
         options_selected: Optional[list[int]],
         text_answer: Optional[str] = None,
         elapsed_ms: int = 0,
+        *,
+        write_ok: bool | None = None,
     ) -> int:
         """记录单道题的答案明细，返回 answer_id。
 
@@ -521,11 +532,12 @@ class SubmissionHistory:
           - 即使唯一索引因老库 dedup 失败而未创建，DELETE+INSERT 的兜底
             逻辑（见 ``_record_answer_fallback``）依然保证幂等。
         """
+        write_status = "unrecorded" if write_ok is None else ("confirmed" if write_ok else "unconfirmed")
         opts_json = json.dumps(options_selected, ensure_ascii=False) if options_selected is not None else None
         sql = (
             "INSERT OR REPLACE INTO answers (run_id, submission_index, question_number,"
-            " question_type, options_selected, text_answer, elapsed_ms, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))"
+            " question_type, options_selected, text_answer, elapsed_ms, write_status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))"
         )
         with self._locked():
             try:
@@ -538,7 +550,7 @@ class SubmissionHistory:
                         question_type,
                         opts_json,
                         text_answer,
-                        int(elapsed_ms),
+                        int(elapsed_ms), write_status,
                     ),
                 )
                 answer_id = _require_lastrowid(cur, "record_answer")
@@ -551,7 +563,7 @@ class SubmissionHistory:
                 # 不应被误当作"幂等冲突"走 DELETE+INSERT。
                 answer_id = self._record_answer_fallback(
                     run_id, submission_index, question_number,
-                    question_type, opts_json, text_answer, elapsed_ms,
+                    question_type, opts_json, text_answer, elapsed_ms, write_status,
                 )
                 # 兜底路径同样是落库，心跳与主路径同权（v4.2 P1-7）
                 self._touch_heartbeat_locked(run_id)
@@ -566,6 +578,7 @@ class SubmissionHistory:
         opts_json: Optional[str],
         text_answer: Optional[str],
         elapsed_ms: int,
+        write_status: str,
     ) -> int:
         """应用层 DELETE + INSERT 兜底幂等（仅在 INSERT OR REPLACE 失败时调用）。"""
         del_sql = (
@@ -573,8 +586,8 @@ class SubmissionHistory:
         )
         ins_sql = (
             "INSERT INTO answers (run_id, submission_index, question_number,"
-            " question_type, options_selected, text_answer, elapsed_ms)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " question_type, options_selected, text_answer, elapsed_ms, write_status)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         )
         self._conn.execute(
             del_sql,
@@ -589,7 +602,7 @@ class SubmissionHistory:
                 question_type,
                 opts_json,
                 text_answer,
-                int(elapsed_ms),
+                int(elapsed_ms), write_status,
             ),
         )
         return _require_lastrowid(cur, "_record_answer_fallback")
@@ -946,7 +959,8 @@ class SubmissionHistory:
                   a.elapsed_ms,a.created_at, COALESCE(s.final_status, 'unrecorded') AS final_status,
                   CASE WHEN m.answer_id IS NOT NULL THEN 'manual_observed'
                        WHEN l.manual=1 THEN 'manual_unverified'
-                       WHEN l.manual=0 THEN 'recorded' ELSE 'unverified' END AS answer_source
+                       WHEN l.manual=0 THEN 'recorded' ELSE 'unverified' END AS answer_source,
+                  a.write_status
                   FROM answers a LEFT JOIN submissions s
                   ON a.run_id=s.run_id AND a.submission_index=s.submission_index
                   LEFT JOIN run_limits l ON a.run_id=l.run_id

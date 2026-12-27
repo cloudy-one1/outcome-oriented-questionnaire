@@ -267,6 +267,7 @@ def test_unknown_submit_reports_the_alert_as_the_reason(monkeypatch, capsys) -> 
     monkeypatch.setattr(
         pipeline, "_answer_current_page", lambda *a, **k: ("ok", {1, 2, 3}, 0, set())
     )
+    monkeypatch.setattr(pipeline, "check_page", lambda *a, **k: None)
     monkeypatch.setattr(pipeline, "advance_to_next_page", lambda *a, **k: ("no_more", ""))
     monkeypatch.setattr(
         pipeline, "find_and_click_submit", lambda _d, **k: pipeline.SUBMIT_UNKNOWN

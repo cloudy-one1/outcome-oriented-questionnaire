@@ -610,6 +610,7 @@ def _run_batch_inner(
                     rescue_gaps=rescue_gaps,
                     manual_submit=manual_submit,
                     fallback_locate=fallback_locate,
+                    page_log=_log,
                 )
 
             except SubmissionAborted as _ab:
@@ -618,7 +619,7 @@ def _run_batch_inner(
                 # 批次以 interrupted 闭合，下次 --resume 从这一份重来。
                 # v3.0：此前该谓词只在轮间生效，答到一半必须等完整份（≈4.5s/题）。
                 _log(f"{prefix} ABORT · {_ab.reason}")
-                state.mark_interrupted()
+                state.mark_interrupted(_ab.reason)
                 _emit(RoundOutcome(
                     index=displayed_idx, outcome="aborted",
                     message=f"已停止：{_ab.reason}", state=state,

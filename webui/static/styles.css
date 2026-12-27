@@ -476,7 +476,9 @@ main { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: 
    题型列要装得下最长的存储名 `matrix_multi` —— 72px 会截成 "matrix_mul"，
    而它正是最需要看清楚的那一格。 */
 .runs-head, .run-row { grid-template-columns: 46px 130px 76px 54px 68px minmax(0, 1fr); }
-.ans-head, .ans-row { grid-template-columns: 85px 48px 70px 70px minmax(45px, 1fr) 58px; }
+.table.answer-table { overflow-x: auto; }
+.ans-head, .ans-row { grid-template-columns: 85px 48px 70px 74px 70px minmax(45px, 1fr) 58px; min-width: 450px; }
+.receipt-warn { color: var(--fail); font-weight: 700; }
 
 .run-row { cursor: pointer; }
 .run-row[aria-selected="true"] > * { background: #eaf1ff; }

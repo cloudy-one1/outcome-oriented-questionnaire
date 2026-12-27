@@ -428,6 +428,7 @@ def _answer_one_question(
                 options_selected=options_selected,
                 text_answer=persisted_text,
                 elapsed_ms=elapsed_ms,
+                write_ok=bool(is_ok),
             )
         except Exception as _he:
             # history 写失败只打印提示，不影响主流程

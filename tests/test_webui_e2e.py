@@ -177,12 +177,12 @@ def console():
                 db.record_answer(run_id=run_id, submission_index=index,
                                  question_number=1, question_type="single",
                                  options_selected=[2], text_answer=None,
-                                 elapsed_ms=120)
+                                 elapsed_ms=120, write_ok=True)
                 db.record_answer(run_id=run_id, submission_index=index,
                                  question_number=5, question_type="text",
                                  options_selected=None,
                                  text_answer=None if kw["no_record_text"] else "张三",
-                                 elapsed_ms=30)
+                                 elapsed_ms=30, write_ok=False)
             outcome = RoundOutcome(index=index, outcome="success",
                                    message="提交成功")
             rounds.append(outcome)
@@ -540,6 +540,8 @@ def test_a_finished_batch_is_listed_and_its_detail_opens(page) -> None:
         lambda d: len(d.find_elements(
             By.CSS_SELECTOR, "#answers-body .ans-row")) > 0)
     assert "成功 3" in _text(page, "attempt-summary")
+    assert "已确认" in _text(page, "answers-body")
+    assert "未确认" in _text(page, "answers-body")
     assert page.find_element(By.ID, "export-selected").is_enabled()
     assert "None" not in _text(page, "answers-body"), "NULL 不许印成字面 None"
 

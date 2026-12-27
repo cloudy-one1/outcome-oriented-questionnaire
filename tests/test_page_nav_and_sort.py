@@ -47,7 +47,7 @@ class FakePageDriver:
         # 三段脚本按各自的开头区分：分页探测 / 翻页点击 / 题目探测
         if script.lstrip().startswith("var nodes ="):
             return json.dumps({"pages": self.pages, "shown": 1,
-                               "lastVisible": self.last_visible})
+                               "lastVisible": self.last_visible, "hasNext": False})
         if script.lstrip().startswith("var sels ="):
             self.clicks += 1
             return self.click_reply
@@ -101,7 +101,7 @@ def test_page_counts_rejects_untrustworthy_probe_results() -> None:
 def test_page_probe_rejects_contradictory_shapes(payload) -> None:
     class BadShape:
         def execute_script(self, *_a, **_k):
-            return json.dumps(payload)
+            return json.dumps({"hasNext": False, **payload})
 
     with pytest.raises(page_nav.PageProbeError):
         page_nav.page_counts(BadShape())

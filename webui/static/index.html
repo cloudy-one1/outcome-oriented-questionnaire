@@ -225,14 +225,16 @@
               <button type="button" class="btn btn-ghost" id="review-failed">确认未收到</button>
             </section>
             <p id="review-log"></p>
+            <p>填写回执只反映程序当时的操作。未确认的选项和文本仅供核对，不代表平台已收到。</p>
             <p id="manual-note" hidden>† 人工提交时页面读数　* 填写时记录，最终值未核实</p>
             <details><summary>逐次结果（含无答题明细的尝试）</summary><p id="attempt-list"></p></details>
           </div>
-          <div class="table" role="table" aria-label="答题明细">
+          <div class="table answer-table" role="table" aria-label="答题明细">
             <div class="table-head ans-head" role="row">
               <span role="columnheader">尝试 / 状态</span>
               <span role="columnheader">题号</span>
               <span role="columnheader">题型</span>
+              <span role="columnheader">填写回执</span>
               <span role="columnheader">选中项</span>
               <span role="columnheader">文本</span>
               <span role="columnheader">耗时</span>
